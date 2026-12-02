@@ -42,7 +42,7 @@ Hosts overwrite the whole Issue body, so concurrent runs can revert each other's
 ```
 
 - A run writes the records of its own rows before it touches the body, and any run of any host rewrites a body row whose mark, used or size differs from its record. No host acts as an aggregator.
-- Only comments whose first line equals the exact marker line count, and a record is applied only if it passes strict validation (known keys, value patterns, at most 1 KB). Invalid records are skipped with a warning.
+- Only comments whose first line equals the exact marker line and whose `author_association` is `OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR` count, a record never adds a row, and a record is applied only if it passes strict validation (known keys, value patterns, at most 1 KB). Invalid records are skipped with a warning.
 - If several comments carry the same marker, the one with the latest update time (then the highest id) is used and edited.
 - The token needs permission to create and edit Issue comments. Record comments appear in the Issue timeline, and creating them notifies subscribers.
 - A row edited by hand in the Issue body is reverted to its record on the next run. Edit or delete the record comment instead.
@@ -64,14 +64,18 @@ The log directory must be writable: with the default on Unix you need write acce
 
 ### Output
 
-- Issue: the successfully measured rows are first saved as record comments (see "Record comments"), then the Issue body is reconciled with `PATCH /repos/{repo}/issues/{number}`. Each round fetches the body and the comments, rewrites every managed row whose mark, used or size differs from its record, and writes the body again. The run succeeds once a fresh read shows all of its own rows matching their records, with at most 3 body writes. There is no wait before the first write. When a read after a write still shows rows out of sync, the run waits a random 0.5 to 2.0 seconds and reads again before the next write, so hosts that collided do not retry in lockstep.
+- Issue: the successfully measured rows are first saved as record comments (see "Record comments"), then the Issue body is reconciled with `PATCH /repos/{repo}/issues/{number}`. Each round fetches the body and the comments, rewrites every managed row whose mark, used or size differs from its record, and writes the body again. An attempt succeeds once a fresh read shows all of its own rows matching their records, and it makes at most 3 body writes.
+- Retry waits: each retry waits a base time of 0.5 s multiplied by the attempt number (0.5 s, then 1.0 s) and by a random factor between 0.5 and 1.5, so machines that start at the same time do not retry in lockstep. There is no wait before the first attempt, and the run reads again after each wait before it writes.
+- The last update of a run gets one more full attempt after a wait with a base of 2.0 s (0.5 s x 4) and the same random factor, before it is declared failed. The single body update of this tool is that last update, so a failed request or unconfirmed rows are retried once in this way.
 - Residual race: GitHub offers no conditional update of an Issue body, so a write from another host can still land after the last read and revert a row. The next run of any host repairs it from the records, so the table converges but is not guaranteed to be correct at every instant.
 - Log: `YYYY-MM-DD.log` in the log directory (DEBUG level; the console shows INFO and above).
 - Results: `results/<hostname>_<YYYYMMDD>.txt` in the working directory, one JSON object per line (JSON Lines despite the `.txt` extension) with `drive`, `used`, `total`, `percent`, `used_size`, `total_size` and `update_result`.
 
 If the host has no rows in the Issue, the tool logs a warning and exits with status 1 without writing. A drive for which `psutil.disk_usage()` fails is logged and skipped.
 
-Exit status: the tool exits with 0 when the update flow completes, and with status 1 when the Issue number is missing or invalid, when the host has no rows in the Issue, when a GitHub request fails at the transport level (for example a timeout), or when its own rows still do not match their records after 3 body writes. A row that is no longer in the Issue body is logged as a warning and does not fail the run.
+Exit status: the tool exits with 0 when the update flow completes, and with status 1 when the Issue number is missing or invalid, when the host has no rows in the Issue, when a GitHub request still fails at the transport level (for example a timeout) after the extra attempt, or when its own rows still do not match their records after the extra attempt. A row that is no longer in the Issue body is logged as a warning and does not fail the run.
+
+A failure to reflect a row is always reported separately from the tool's main result. update-softwares never lets it stop the upgrade and posts a separate "Failed to reflect the Issue row" comment. calculate-storage has no other work to protect, so its exit status 1 is the failure signal.
 
 ## Deployment scripts
 

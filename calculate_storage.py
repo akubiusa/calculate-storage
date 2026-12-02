@@ -12,7 +12,9 @@ import logging
 
 GITHUB_REQUEST_TIMEOUT = (5, 30)
 MAX_UPDATE_ATTEMPTS = 3
-RETRY_WAIT_SECONDS = (0.5, 2.0)
+RETRY_BASE_WAIT_SECONDS = 0.5
+RETRY_JITTER_RANGE = (0.5, 1.5)
+TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR")
 COMMENTS_PER_PAGE = 100
 RECORD_MAX_BYTES = 1024
 RECORD_CHECKMARKS = ("✅", "🔴")
@@ -153,6 +155,18 @@ class GitHubIssue:
     return computer_drives
 
   def update_issue_body(self):
+    try:
+      return self.__reconcile_issue_body()
+    except Exception as e:
+      logging.warning(f"Issue update failed ({type(e).__name__}), retrying once after a longer wait")
+    time.sleep(self.__jittered(RETRY_BASE_WAIT_SECONDS * (MAX_UPDATE_ATTEMPTS + 1)))
+    return self.__reconcile_issue_body()
+
+  @staticmethod
+  def __jittered(seconds):
+    return seconds * random.uniform(*RETRY_JITTER_RANGE)
+
+  def __reconcile_issue_body(self):
     self.__upsert_records()
 
     patches = 0
@@ -178,7 +192,7 @@ class GitHubIssue:
         break
       if patches > 0 and not waited:
         # Re-read after the wait: a write built from a pre-wait read would reopen the collision window.
-        time.sleep(random.uniform(*RETRY_WAIT_SECONDS))
+        time.sleep(self.__jittered(RETRY_BASE_WAIT_SECONDS * patches))
         waited = True
         continue
 
@@ -245,7 +259,7 @@ class GitHubIssue:
       )
       items = response.json()
       comments.extend(
-        {"id": item["id"], "body": item["body"], "updated_at": item["updated_at"]}
+        {"id": item["id"], "body": item["body"], "updated_at": item["updated_at"], "author_association": item.get("author_association")}
         for item in items
         if type(item["id"]) is int
       )
@@ -288,7 +302,10 @@ class GitHubIssue:
     winners = {}
     for key in keys:
       marker_line = self.__record_marker_line(*key)
-      matching = [c for c in comments if c["body"].split("\n", 1)[0].rstrip("\r") == marker_line]
+      matching = [
+        c for c in comments
+        if c["author_association"] in TRUSTED_ASSOCIATIONS and c["body"].split("\n", 1)[0].rstrip("\r") == marker_line
+      ]
       if matching:
         winners[key] = max(matching, key=lambda c: (c["updated_at"], c["id"]))
     return winners

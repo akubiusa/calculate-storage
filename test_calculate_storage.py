@@ -53,7 +53,8 @@ class FakeIssueServer:
     if url == f"{self.issue_url}/comments" and method == "GET":
       params = kwargs["params"]
       start = (params["page"] - 1) * params["per_page"]
-      return self._response(200, self.comments[start:start + params["per_page"]])
+      page = self.comments[start:start + params["per_page"]]
+      return self._response(200, [{"author_association": "OWNER", **comment} for comment in page])
     if url == f"{self.issue_url}/comments" and method == "POST":
       comment = {"id": self._next_id, "body": kwargs["json"]["body"], "updated_at": self._timestamp()}
       self._next_id += 1
@@ -311,7 +312,7 @@ class TestCalculateStorage(unittest.TestCase):
       self.assertIn("GitHub API PATCH request failed (Timeout)", log.output[0])
       self.assertNotIn("secret detail", log.output[0])
       patches = server.body_patches()
-      self.assertEqual(len(patches), 1)
+      self.assertEqual(len(patches), 2)
       self.assertEqual(patches[0]["headers"], {"Authorization": "token test_token"})
       self.assertEqual(patches[0]["timeout"], (5, 30))
       self.assertEqual(
@@ -333,7 +334,7 @@ class TestCalculateStorage(unittest.TestCase):
     )
 
     def intercept(server, method, url):
-      if method == "GET" and url == server.issue_url and len(server.sent("GET", server.issue_url)) == 2:
+      if method == "GET" and url == server.issue_url and len(server.sent("GET", server.issue_url)) >= 2:
         raise calculate_storage.requests.exceptions.Timeout("secret detail")
 
     server.intercept = intercept
@@ -347,7 +348,7 @@ class TestCalculateStorage(unittest.TestCase):
       self.assertEqual(exit_status, 1)
       self.assertIn("GitHub API GET request failed (Timeout)", log.output[0])
       self.assertNotIn("secret detail", log.output[0])
-      self.assertEqual(len(server.sent("GET", server.issue_url)), 2)
+      self.assertEqual(len(server.sent("GET", server.issue_url)), 3)
     finally:
       self._cleanup_logging_handlers()
       tmpdir.cleanup()
@@ -730,7 +731,31 @@ class TestRecordComments(unittest.TestCase):
 
   def _find(self, comments, keys=(("HOST", "C"),)):
     issue = self._issue(FakeIssueServer(ROW_C))
-    return issue._GitHubIssue__find_records(comments, set(keys))
+    return issue._GitHubIssue__find_records([{"author_association": "OWNER", **c} for c in comments], set(keys))
+
+  def test_records_from_untrusted_authors_are_ignored(self):
+    for association in ("NONE", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "MANNEQUIN", None):
+      with self.subTest(association):
+        comment = {"id": 7, "body": RECORD_C, "updated_at": OLD_TIMESTAMP, "author_association": association}
+
+        self.assertEqual(self._find([comment]), {})
+
+  def test_records_from_every_trusted_association_are_used(self):
+    for association in ("OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"):
+      with self.subTest(association):
+        comment = {"id": 7, "body": RECORD_C, "updated_at": OLD_TIMESTAMP, "author_association": association}
+
+        self.assertEqual(list(self._find([comment])), [("HOST", "C")])
+
+  def test_upsert_creates_its_own_record_instead_of_editing_an_untrusted_lookalike(self):
+    forged = {"id": 7, "body": RECORD_C.replace("50.00", "1.00"), "updated_at": "2026-12-01T00:00:00Z", "author_association": "NONE"}
+    server = FakeIssueServer(ROW_C, comments=[forged])
+
+    self._upsert(server)
+
+    writes = server.comment_writes()
+    self.assertEqual([w["method"] for w in writes], ["POST"])
+    self.assertEqual(writes[0]["json"], {"body": RECORD_C})
 
   def test_find_records_returns_validated_values(self):
     found = self._find([{"id": 7, "body": RECORD_C.replace("\n", "\r\n"), "updated_at": OLD_TIMESTAMP}])
@@ -922,7 +947,7 @@ class TestUpdateFlow(unittest.TestCase):
         ("PATCH", server.issue_url),
         ("GET", server.issue_url),
         ("GET", comments_url),
-        ("SLEEP", 2.0),
+        ("SLEEP", 0.75),
         ("GET", server.issue_url),
         ("GET", comments_url),
         ("PATCH", server.issue_url),
@@ -930,10 +955,19 @@ class TestUpdateFlow(unittest.TestCase):
         ("GET", comments_url),
       ]
     )
-    server.uniform.assert_called_once_with(*calculate_storage.RETRY_WAIT_SECONDS)
-    self.assertEqual(calculate_storage.RETRY_WAIT_SECONDS, (0.5, 2.0))
+    server.uniform.assert_called_once_with(0.5, 1.5)
 
-  def test_update_fails_after_three_lost_body_patches(self):
+  def test_retry_wait_grows_with_the_attempt_number(self):
+    server = FakeIssueServer(ROW_C)
+    server.intercept = lambda s, method, url: lose_body_patches(s, method, url) if len(s.body_patches()) <= 2 else None
+
+    _, result = self._update(server)
+
+    self.assertTrue(result)
+    self.assertEqual(len(server.body_patches()), 3)
+    self.assertEqual(server.sleeps(), [0.75, 1.5])
+
+  def test_update_fails_after_the_extra_attempt_when_all_body_patches_are_lost(self):
     server = FakeIssueServer(ROW_C)
     server.intercept = lose_body_patches
 
@@ -941,11 +975,39 @@ class TestUpdateFlow(unittest.TestCase):
       self._update(server)
 
     self.assertEqual(str(context.exception), ISSUE_FAILURE)
-    self.assertEqual(len(server.body_patches()), 3)
-    self.assertEqual(len(server.sent("GET", server.issue_url)), 7)
-    self.assertEqual(server.sleeps(), [2.0, 2.0])
+    self.assertEqual(len(server.body_patches()), 6)
+    self.assertEqual(len(server.sent("GET", server.issue_url)), 13)
+    self.assertEqual(server.sleeps(), [0.75, 1.5, 3.0, 0.75, 1.5])
     self.assertEqual(server.requests[-1]["method"], "GET")
     self.assertEqual(server.requests[-1]["url"], f"{server.issue_url}/comments")
+
+  def test_extra_full_attempt_after_a_longer_wait_can_still_succeed(self):
+    server = FakeIssueServer(ROW_C)
+    server.intercept = lambda s, method, url: lose_body_patches(s, method, url) if len(s.body_patches()) <= 3 else None
+
+    _, result = self._update(server)
+
+    self.assertTrue(result)
+    self.assertEqual(len(server.body_patches()), 4)
+    self.assertEqual(server.sleeps(), [0.75, 1.5, 3.0])
+    self.assertEqual(server.body, MINE)
+
+  def test_a_failed_request_gets_the_extra_attempt_too(self):
+    server = FakeIssueServer(ROW_C)
+
+    def intercept(server, method, url):
+      if method == "POST" and len(server.sent("POST")) == 1:
+        raise calculate_storage.requests.exceptions.ConnectionError("secret detail")
+
+    server.intercept = intercept
+
+    with self.assertLogs(level="WARNING") as log:
+      _, result = self._update(server)
+
+    self.assertTrue(result)
+    self.assertEqual(server.sleeps(), [3.0])
+    self.assertEqual(server.body, MINE)
+    self.assertEqual(log.output, ["WARNING:root:Issue update failed (GitHubRequestError), retrying once after a longer wait"])
 
   def test_mismatch_on_another_hosts_row_alone_does_not_fail_the_run(self):
     server = FakeIssueServer(f"{MINE}\n{OTHER_STALE}", comments=[{"id": 7, "body": RECORD_C, "updated_at": OLD_TIMESTAMP}, other_comment()])
@@ -1020,6 +1082,8 @@ class TestUpdateFlow(unittest.TestCase):
 
     self.assertEqual(str(context.exception), "POST request failed (ConnectionError)")
     self.assertEqual(server.body_patches(), [])
+    self.assertEqual(len(server.sent("POST")), 2)
+    self.assertEqual(server.sleeps(), [3.0])
 
   def _run_main(self, server):
     tmpdir = tempfile.TemporaryDirectory()
