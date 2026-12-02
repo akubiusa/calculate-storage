@@ -4,8 +4,8 @@ function Test-Command {
     [string]$command
   )
   if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
-    Write-Host "Please install $command"
-    exit 1
+    # throw, not exit: under `irm | iex` the script runs in the caller's shell, so exit would close it, including on success
+    throw "Please install $command"
   }
 }
 
@@ -28,13 +28,13 @@ $env:CALCULATE_STORAGE_LOG_DIR = Join-Path $projectPath "logs"
 if (-not (Test-Path "$projectPath\.git")) {
   git clone https://github.com/book000/calculate-storage.git .
   if ($LASTEXITCODE -ne 0) {
-    exit $LASTEXITCODE
+    throw "git clone failed (exit code $LASTEXITCODE)"
   }
 }
 else {
   git pull
   if ($LASTEXITCODE -ne 0) {
-    exit $LASTEXITCODE
+    throw "git pull failed (exit code $LASTEXITCODE)"
   }
 }
 
@@ -42,14 +42,16 @@ else {
 if (-not (Test-Path "$projectPath\venv")) {
   python3 -m venv venv
   if ($LASTEXITCODE -ne 0) {
-    exit $LASTEXITCODE
+    throw "python3 -m venv failed (exit code $LASTEXITCODE)"
   }
 }
 
 .\venv\Scripts\pip install -r requirements.txt
 if ($LASTEXITCODE -ne 0) {
-  exit $LASTEXITCODE
+  throw "pip install failed (exit code $LASTEXITCODE)"
 }
 
 .\venv\Scripts\python calculate_storage.py $env:ISSUE_NUMBER
-exit $LASTEXITCODE
+if ($LASTEXITCODE -ne 0) {
+  throw "calculate_storage.py failed (exit code $LASTEXITCODE)"
+}
