@@ -32,6 +32,23 @@ Each managed row is a Markdown table row followed by an HTML comment marker that
 - Rows without a marker are kept unchanged. A marker row whose table part does not split into 7 `|`-separated parts or whose size column does not match the format above is not parsed, so it is never updated, but it is kept unchanged when the body is rewritten. Keep the format exact for the row to be updated.
 - Add the rows yourself; the tool never creates new ones. After an update the mark is 🔴 when usage is above 90%, otherwise ✅.
 
+### Record comments
+
+Hosts overwrite the whole Issue body, so concurrent runs can revert each other's rows. To make that repairable, every managed row also has one record comment on the Issue, written and edited only by the host named in the row marker:
+
+```
+<!-- calculate-storage-record#hostname1#C -->
+{"checkmark": "✅", "used": "1.20 TB (75.0%)", "size": "1.60 TB"}
+```
+
+- A run writes the records of its own rows before it touches the body, and any run of any host rewrites a body row whose mark, used or size differs from its record. No host acts as an aggregator.
+- Only comments whose first line equals the exact marker line count, and a record is applied only if it passes strict validation (known keys, value patterns, at most 1 KB). Invalid records are skipped with a warning.
+- If several comments carry the same marker, the one with the latest update time (then the highest id) is used and edited.
+- The token needs permission to create and edit Issue comments. Record comments appear in the Issue timeline, and creating them notifies subscribers.
+- A row edited by hand in the Issue body is reverted to its record on the next run. Edit or delete the record comment instead.
+- Rollout: upgrade all hosts together. A host that wrote records and is then run with an older version writes body values newer than its last record, and the next upgraded run overwrites them with the stale record. Rows of hosts that never wrote a record are never healed.
+- Rollback: revert the code on all hosts. The leftover record comments are inert and can be deleted by hand.
+
 ## Usage
 
 ```bash
@@ -47,13 +64,14 @@ The log directory must be writable: with the default on Unix you need write acce
 
 ### Output
 
-- Issue: the successfully measured rows of the Issue body are updated through `PATCH /repos/{repo}/issues/{number}`. The body is fetched again just before writing to preserve other rows, but changes made between that fetch and the PATCH can still be overwritten.
+- Issue: the successfully measured rows are first saved as record comments (see "Record comments"), then the Issue body is reconciled with `PATCH /repos/{repo}/issues/{number}`. Each round fetches the body and the comments, rewrites every managed row whose mark, used or size differs from its record, and writes the body again. The run succeeds once a fresh read shows all of its own rows matching their records, with at most 3 body writes.
+- Residual race: GitHub offers no conditional update of an Issue body, so a write from another host can still land after the last read and revert a row. The next run of any host repairs it from the records, so the table converges but is not guaranteed to be correct at every instant.
 - Log: `YYYY-MM-DD.log` in the log directory (DEBUG level; the console shows INFO and above).
 - Results: `results/<hostname>_<YYYYMMDD>.txt` in the working directory, one JSON object per line (JSON Lines despite the `.txt` extension) with `drive`, `used`, `total`, `percent`, `used_size`, `total_size` and `update_result`.
 
 If the host has no rows in the Issue, the tool logs a warning and exits with status 1 without writing. A drive for which `psutil.disk_usage()` fails is logged and skipped.
 
-Exit status: the tool exits with 0 when the update flow completes, and with status 1 when the Issue number is missing or invalid or when the host has no rows in the Issue.
+Exit status: the tool exits with 0 when the update flow completes, and with status 1 when the Issue number is missing or invalid, when the host has no rows in the Issue, when a GitHub request fails at the transport level (for example a timeout), or when its own rows still do not match their records after 3 body writes. A row that is no longer in the Issue body is logged as a warning and does not fail the run.
 
 ## Deployment scripts
 
