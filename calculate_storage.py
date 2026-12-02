@@ -1,14 +1,29 @@
 import datetime
 import json
+import random
 import re
 import sys
 import os
 import socket
+import time
 import psutil
 import requests
 import logging
 
 GITHUB_REQUEST_TIMEOUT = (5, 30)
+MAX_UPDATE_ATTEMPTS = 3
+RETRY_BASE_WAIT_SECONDS = 0.5
+RETRY_JITTER_RANGE = (0.5, 1.5)
+TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR")
+COMMENTS_PER_PAGE = 100
+RECORD_MAX_BYTES = 1024
+RECORD_CHECKMARKS = ("✅", "🔴")
+RECORD_USED_REGEX = re.compile(r"^[0-9.]+ [TGMK]?B \([0-9.]+%\)$")
+RECORD_SIZE_REGEX = re.compile(r"^[0-9.]+ [TGMK]?B$")
+RECORD_KEYS = {"checkmark", "used", "size"}
+
+class IssueUpdateError(Exception):
+  pass
 
 class GitHubRequestError(requests.exceptions.RequestException):
   def __init__(self, method, error):
@@ -126,7 +141,6 @@ class GitHubIssue:
         storage_row["markdown"]["checkmark"] = checkmark
         storage_row["markdown"]["used"] = f"{used_size} ({used_percent}%)"
         storage_row["markdown"]["size"] = total_size
-        storage_row["markdown"]["raw"] = f"| {storage_row['markdown']['checkmark']} | {storage_row['markdown']['computer_name']} | {storage_row['markdown']['drive']} | {storage_row['markdown']['used']} | {storage_row['markdown']['size']} ({storage_row['markdown']['drive_type']}) |"
 
         self.dirty_rows.add((computer_name, drive))
         return True
@@ -141,105 +155,227 @@ class GitHubIssue:
     return computer_drives
 
   def update_issue_body(self):
-    self.body = self.__get_issue_body()
-
-    rows = self.body.split("\n")
-    new_rows = []
-    for row in rows:
-      m = self.row_regex.match(row)
-      if m is None:
-        new_rows.append(row)
-        continue
-
-      computer_name = m.group("computer_name")
-      drive = m.group("drive")
-      if (computer_name, drive) not in self.dirty_rows:  # noqa: E111
-        new_rows.append(row)
-        continue
-      for storage_row in self.storage_rows:
-        if storage_row["computer_name"] == computer_name and storage_row["drive"] == drive:
-          new_rows.append(storage_row["markdown"]["raw"] + f" <!-- calculate-storage#{computer_name}#{drive} -->")
-          break
-      else:
-        new_rows.append(row)
-
-    self.body = "\n".join(new_rows)
-
     try:
-      response = requests.patch(
-        f"https://api.github.com/repos/{self.repo_name}/issues/{self.issue_number}",
-        headers={
-          "Authorization" : f"token {self.github_token}"
-        },
-        json={
-          "body": self.body
-        },
-        timeout=GITHUB_REQUEST_TIMEOUT
-      )
-    except requests.exceptions.RequestException as e:
-      raise GitHubRequestError("PATCH", e) from e
+      return self.__reconcile_issue_body()
+    except Exception as e:
+      logging.warning(f"Issue update failed ({type(e).__name__}), retrying once after a longer wait")
+    time.sleep(self.__jittered(RETRY_BASE_WAIT_SECONDS * (MAX_UPDATE_ATTEMPTS + 1)))
+    return self.__reconcile_issue_body()
 
-    if response.status_code != 200:
-      raise Exception(f"Failed to update issue body: {response.text}")
+  @staticmethod
+  def __jittered(seconds):
+    return seconds * random.uniform(*RETRY_JITTER_RANGE)
 
+  def __reconcile_issue_body(self):
+    self.__upsert_records()
+
+    patches = 0
+    waited = False
+    while True:
+      self.body = self.__get_issue_body()
+      lines = self.body.split("\n")
+      parsed = [self.__parse_row_line(line) for line in lines]
+      keys = {(row["computer_name"], row["drive"]) for row in parsed if row is not None}
+      records = self.__find_records(self.__list_comments(), keys)
+
+      rewrites = {}
+      for index, row in enumerate(parsed):
+        if row is None:
+          continue
+        record = records.get((row["computer_name"], row["drive"]))
+        if record is not None and self.__record_values(row["markdown"]) != record["values"]:
+          rewrites[index] = self.__rewrite_row_line(lines[index], row, record["values"])
+
+      out_of_sync = {(parsed[index]["computer_name"], parsed[index]["drive"]) for index in rewrites}
+      unconfirmed = {key for key in self.dirty_rows if key in keys and (key not in records or key in out_of_sync)}
+      if not rewrites or patches == MAX_UPDATE_ATTEMPTS:
+        break
+      if patches > 0 and not waited:
+        # Re-read after the wait: a write built from a pre-wait read would reopen the collision window.
+        time.sleep(self.__jittered(RETRY_BASE_WAIT_SECONDS * patches))
+        waited = True
+        continue
+
+      for index in rewrites:
+        key = (parsed[index]["computer_name"], parsed[index]["drive"])
+        if key not in self.dirty_rows:
+          logging.info(f"Healed row {key[0]}#{key[1]}")
+      new_body = "\n".join(rewrites.get(index, line) for index, line in enumerate(lines))
+      self.__send("PATCH", self.__issue_url(), 200, "Failed to update issue body", json={"body": new_body})
+      self.body = new_body
+      patches += 1
+      waited = False
+
+    if unconfirmed:
+      raise IssueUpdateError(f"{len(unconfirmed)} row(s) could not be confirmed in the Issue body after {MAX_UPDATE_ATTEMPTS} attempts")
+
+    for computer_name, drive in sorted(self.dirty_rows - keys):
+      logging.warning(f"Row {computer_name}#{drive} was not found in the Issue body")
     self.dirty_rows.clear()
     return True
 
+  @staticmethod
+  def __rewrite_row_line(line, row, values):
+    markdown = row["markdown"]
+    return (
+      f"| {values['checkmark']} | {markdown['computer_name']} | {markdown['drive']} | {values['used']} | "
+      f"{values['size']} ({markdown['drive_type']}) | "
+      f"<!-- calculate-storage#{row['computer_name']}#{row['drive']} -->"
+      + ("\r" if line.endswith("\r") else "")
+    )
+
   def __get_issue_body(self):
-    url = f"https://api.github.com/repos/{self.repo_name}/issues/{self.issue_number}"
-    headers = {
-      "Authorization": f"token {self.github_token}"
-    }
-
-    try:
-      response = requests.get(url, headers=headers, timeout=GITHUB_REQUEST_TIMEOUT)
-    except requests.exceptions.RequestException as e:
-      raise GitHubRequestError("GET", e) from e
-    if response.status_code != 200:
-      raise Exception(f"Failed to get issue body: {response.text}")
-
+    response = self.__send("GET", self.__issue_url(), 200, "Failed to get issue body")
     return response.json()["body"]
 
+  def __issue_url(self):
+    return f"https://api.github.com/repos/{self.repo_name}/issues/{self.issue_number}"
+
+  def __send(self, method, url, expected_status, failure_message, **kwargs):
+    send = getattr(requests, method.lower())
+    try:
+      response = send(
+        url,
+        headers={"Authorization": f"token {self.github_token}"},
+        timeout=GITHUB_REQUEST_TIMEOUT,
+        **kwargs
+      )
+    except requests.exceptions.RequestException as e:
+      raise GitHubRequestError(method, e) from e
+    if response.status_code != expected_status:
+      raise Exception(f"{failure_message}: {response.text}")
+    return response
+
+  def __list_comments(self):
+    comments = []
+    page = 1
+    while True:
+      response = self.__send(
+        "GET",
+        f"{self.__issue_url()}/comments",
+        200,
+        "Failed to list issue comments",
+        params={"per_page": COMMENTS_PER_PAGE, "page": page}
+      )
+      items = response.json()
+      comments.extend(
+        {"id": item["id"], "body": item["body"], "updated_at": item["updated_at"], "author_association": item.get("author_association")}
+        for item in items
+        if type(item["id"]) is int
+      )
+      if len(items) < COMMENTS_PER_PAGE:
+        return comments
+      page += 1
+
+  @staticmethod
+  def __record_marker_line(computer_name, drive):
+    return f"<!-- calculate-storage-record#{computer_name}#{drive} -->"
+
+  @staticmethod
+  def __record_values(markdown):
+    return {"checkmark": markdown["checkmark"], "used": markdown["used"], "size": markdown["size"]}
+
+  @staticmethod
+  def __parse_record(body):
+    if len(body.encode("utf-8")) > RECORD_MAX_BYTES:
+      return None
+    parts = body.split("\n", 1)
+    if len(parts) != 2:
+      return None
+    try:
+      values = json.loads(parts[1])
+    except (ValueError, RecursionError):
+      return None
+    if not isinstance(values, dict) or set(values) != RECORD_KEYS:
+      return None
+    if not all(isinstance(value, str) for value in values.values()):
+      return None
+    if (
+      values["checkmark"] not in RECORD_CHECKMARKS
+      or RECORD_USED_REGEX.fullmatch(values["used"]) is None
+      or RECORD_SIZE_REGEX.fullmatch(values["size"]) is None
+    ):
+      return None
+    return values
+
+  def __winning_comments(self, comments, keys):
+    winners = {}
+    for key in keys:
+      marker_line = self.__record_marker_line(*key)
+      matching = [
+        c for c in comments
+        if c["author_association"] in TRUSTED_ASSOCIATIONS and c["body"].split("\n", 1)[0].rstrip("\r") == marker_line
+      ]
+      if matching:
+        winners[key] = max(matching, key=lambda c: (c["updated_at"], c["id"]))
+    return winners
+
+  def __find_records(self, comments, keys):
+    records = {}
+    for key, winner in self.__winning_comments(comments, keys).items():
+      values = self.__parse_record(winner["body"])
+      if values is None:
+        logging.warning(f"Skipped invalid record {key[0]}#{key[1]}")
+        continue
+      records[key] = {"id": winner["id"], "values": values}
+    return records
+
+  def __upsert_records(self):
+    markdowns = {(row["computer_name"], row["drive"]): row["markdown"] for row in self.storage_rows}
+    keys = sorted(key for key in self.dirty_rows if key in markdowns)
+    if not keys:
+      return
+
+    winners = self.__winning_comments(self.__list_comments(), keys)
+    for key in keys:
+      values = self.__record_values(markdowns[key])
+      winner = winners.get(key)
+      if winner is not None and self.__parse_record(winner["body"]) == values:
+        continue
+
+      body = self.__record_marker_line(*key) + "\n" + json.dumps(values, ensure_ascii=False)
+      if winner is None:
+        self.__send("POST", f"{self.__issue_url()}/comments", 201, "Failed to create issue comment", json={"body": body})
+      else:
+        self.__send(
+          "PATCH",
+          f"https://api.github.com/repos/{self.repo_name}/issues/comments/{winner['id']}",
+          200,
+          "Failed to update issue comment",
+          json={"body": body}
+        )
+      logging.info(f"Updated record {key[0]}#{key[1]}")
+
   def __get_storage_rows(self):
-    storage_rows = []
-    lines = self.body.split("\n")
+    rows = (self.__parse_row_line(line) for line in self.body.split("\n"))
+    return [row for row in rows if row is not None]
 
-    for line in lines:
-      m = self.row_regex.match(line)
-      if m is None:
-        continue
+  def __parse_row_line(self, line):
+    m = self.row_regex.match(line)
+    if m is None:
+      return None
 
-      # Split the table part on "|"; a valid row yields 7 parts (empty edges + 5 columns)
-      markdown = m.group("markdown")
-      split_markdown = markdown.split("|")
-      if len(split_markdown) != 7:
-        continue
-      checkmark = split_markdown[1].strip()
-      view_computer_name = split_markdown[2].strip()
-      drive = split_markdown[3].strip()
-      used = split_markdown[4].strip()
-      size_raw = split_markdown[5].strip()
-      match_size = self.size_regex.match(size_raw)
-      if match_size is None:
-        continue
-      size = match_size.group("size")
-      drive_type = match_size.group("drive_type")
+    # Split the table part on "|"; a valid row yields 7 parts (empty edges + 5 columns)
+    markdown = m.group("markdown")
+    split_markdown = markdown.split("|")
+    if len(split_markdown) != 7:
+      return None
+    match_size = self.size_regex.match(split_markdown[5].strip())
+    if match_size is None:
+      return None
 
-      storage_rows.append({
-        "markdown": {
-          "checkmark": checkmark,
-          "computer_name": view_computer_name,
-          "drive": drive,
-          "used": used,
-          "size": size,
-          "drive_type": drive_type,
-          "raw": markdown
-        },
-        "computer_name": m.group("computer_name"),
-        "drive": m.group("drive")
-      })
-
-    return storage_rows
+    return {
+      "markdown": {
+        "checkmark": split_markdown[1].strip(),
+        "computer_name": split_markdown[2].strip(),
+        "drive": split_markdown[3].strip(),
+        "used": split_markdown[4].strip(),
+        "size": match_size.group("size"),
+        "drive_type": match_size.group("drive_type")
+      },
+      "computer_name": m.group("computer_name"),
+      "drive": m.group("drive")
+    }
 
   def get_human_readable_size(self, size):
     units = ['B', 'KB', 'MB', 'GB', 'TB']
@@ -346,6 +482,9 @@ def main():
     github_issue.update_issue_body()
   except GitHubRequestError as e:
     logging.error(f"GitHub API {e.method} request failed ({e.error_type})")
+    return 1
+  except IssueUpdateError as e:
+    logging.error(f"Failed to confirm Issue update: {e}")
     return 1
   return 0
 

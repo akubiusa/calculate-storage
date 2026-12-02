@@ -38,7 +38,9 @@ Managed rows are `| mark | computer | drive | used | size (type) | <!-- calculat
 
 - The marker's `drive` is what is passed to `psutil.disk_usage()`; it can differ from the displayed drive column.
 - Rows without a marker are kept as is. Marker rows that fail parsing (not 7 `|`-separated parts, or an invalid size column) are not loaded or updated, and are kept unchanged when the body is rewritten. Keep parsing and regeneration consistent when changing `row_regex` or `size_regex`.
-- `update_issue_body()` re-fetches the body just before the `PATCH` to avoid overwriting concurrent updates from other hosts.
+- `update_issue_body()` first upserts one record comment per updated row (`<!-- calculate-storage-record#<computer_name>#<drive> -->` plus a JSON line with checkmark, used and size, written only by the owning host), then repeatedly re-reads the body and comments and rewrites every managed row that differs from its record. Records are accepted only from authors whose `author_association` is in `TRUSTED_ASSOCIATIONS` (`OWNER`, `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`), and a record never adds a row.
+- An attempt makes at most 3 body writes (`MAX_UPDATE_ATTEMPTS`) with no wait before the first one. Each retry waits `RETRY_BASE_WAIT_SECONDS` (0.5 s) times the attempt number times a random factor from `RETRY_JITTER_RANGE` (0.5 to 1.5) and then re-reads before writing.
+- The last (and only) update of a run gets one more full attempt after a wait of `RETRY_BASE_WAIT_SECONDS * (MAX_UPDATE_ATTEMPTS + 1)` times the same factor, before `IssueUpdateError` (or the request error) is raised (exit status 1) when the host's own rows are still unconfirmed.
 
 ## Conventions
 

@@ -1,3 +1,5 @@
+import contextlib
+import datetime
 import unittest
 from unittest.mock import patch, MagicMock
 from collections import namedtuple
@@ -9,6 +11,102 @@ import tempfile
 
 DiskUsage = namedtuple("DiskUsage", "total used free percent")
 
+class FakeIssueServer:
+  API = "https://api.github.com/repos"
+
+  def __init__(self, body, comments=None, queued_bodies=None, repo="test_repo", issue_number=1):
+    self.body = body
+    self.comments = list(comments or [])
+    self.queued_bodies = list(queued_bodies or [])
+    self.issue_url = f"{self.API}/{repo}/issues/{issue_number}"
+    self.comment_url_prefix = f"{self.API}/{repo}/issues/comments/"
+    self.requests = []
+    self.intercept = None
+    self._clock = 0
+    self._next_id = 1000
+
+  def _timestamp(self):
+    self._clock += 1
+    moment = datetime.datetime(2026, 12, 2) + datetime.timedelta(seconds=self._clock)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+  @staticmethod
+  def _response(status, payload=None, text=""):
+    response = MagicMock()
+    response.status_code = status
+    response.json.return_value = payload
+    response.text = text
+    return response
+
+  def _handle(self, method, url, kwargs):
+    self.requests.append({"method": method, "url": url, **kwargs})
+    if self.intercept is not None:
+      response = self.intercept(self, method, url)
+      if response is not None:
+        return response
+    if url == self.issue_url and method == "GET":
+      body = self.queued_bodies.pop(0) if self.queued_bodies else self.body
+      return self._response(200, {"body": body})
+    if url == self.issue_url and method == "PATCH":
+      self.body = kwargs["json"]["body"]
+      return self._response(200, {"body": self.body})
+    if url == f"{self.issue_url}/comments" and method == "GET":
+      params = kwargs["params"]
+      start = (params["page"] - 1) * params["per_page"]
+      page = self.comments[start:start + params["per_page"]]
+      return self._response(200, [{"author_association": "OWNER", **comment} for comment in page])
+    if url == f"{self.issue_url}/comments" and method == "POST":
+      comment = {"id": self._next_id, "body": kwargs["json"]["body"], "updated_at": self._timestamp()}
+      self._next_id += 1
+      self.comments.append(comment)
+      return self._response(201, comment)
+    if method == "PATCH" and url.startswith(self.comment_url_prefix):
+      comment_id = int(url[len(self.comment_url_prefix):])
+      for comment in self.comments:
+        if comment["id"] == comment_id:
+          comment["body"] = kwargs["json"]["body"]
+          comment["updated_at"] = self._timestamp()
+          return self._response(200, comment)
+      return self._response(404, text="Not Found")
+    raise AssertionError(f"Unexpected request: {method} {url}")
+
+  def get(self, url, **kwargs):
+    return self._handle("GET", url, kwargs)
+
+  def patch(self, url, **kwargs):
+    return self._handle("PATCH", url, kwargs)
+
+  def post(self, url, **kwargs):
+    return self._handle("POST", url, kwargs)
+
+  @contextlib.contextmanager
+  def patched(self):
+    def record_sleep(seconds):
+      self.requests.append({"method": "SLEEP", "url": seconds})
+
+    with patch.multiple("calculate_storage.requests", get=self.get, patch=self.patch, post=self.post), \
+         patch("calculate_storage.time.sleep", side_effect=record_sleep) as sleep, \
+         patch("calculate_storage.random.uniform", side_effect=lambda low, high: high) as uniform:
+      self.sleep = sleep
+      self.uniform = uniform
+      yield
+
+  def sleeps(self):
+    return [r["url"] for r in self.requests if r["method"] == "SLEEP"]
+
+  def sent(self, method, url=None):
+    return [r for r in self.requests if r["method"] == method and (url is None or r["url"] == url)]
+
+  def body_patches(self):
+    return self.sent("PATCH", self.issue_url)
+
+  def comment_writes(self):
+    return [
+      r for r in self.requests
+      if (r["method"] == "POST" and r["url"] == f"{self.issue_url}/comments")
+      or (r["method"] == "PATCH" and r["url"].startswith(self.comment_url_prefix))
+    ]
+
 class TestCalculateStorage(unittest.TestCase):
   def _cleanup_logging_handlers(self):
     root_logger = calculate_storage.logging.getLogger()
@@ -16,25 +114,21 @@ class TestCalculateStorage(unittest.TestCase):
       root_logger.removeHandler(handler)
       if hasattr(handler, "close"):
         handler.close()
-  @patch('calculate_storage.requests.get')
-  @patch('calculate_storage.requests.patch')
-  def test_github_issue_update(self, mock_patch, mock_get):
-    mock_get.return_value.status_code = 200
-    mock_get.return_value.json.return_value = {"body": "| ✅ | TEST_COMPUTER | C: | 50% | 100 GB (SSD) | <!-- calculate-storage#TEST_COMPUTER#C -->"}
+  def test_github_issue_update(self):
+    server = FakeIssueServer("| ✅ | TEST_COMPUTER | C: | 50% | 100 GB (SSD) | <!-- calculate-storage#TEST_COMPUTER#C -->")
 
-    mock_patch.return_value.status_code = 200
+    with server.patched():
+      github_issue = calculate_storage.GitHubIssue("test_repo", 1, "test_token")
+      usage = MagicMock()
+      usage.used = 50 * 1024 * 1024 * 1024  # 50 GB
+      usage.total = 100 * 1024 * 1024 * 1024  # 100 GB
+      usage.percent = 50
 
-    github_issue = calculate_storage.GitHubIssue("test_repo", 1, "test_token")
-    usage = MagicMock()
-    usage.used = 50 * 1024 * 1024 * 1024  # 50 GB
-    usage.total = 100 * 1024 * 1024 * 1024  # 100 GB
-    usage.percent = 50
+      result = github_issue.update_storage_row("TEST_COMPUTER", "C", usage)
+      self.assertTrue(result)
 
-    result = github_issue.update_storage_row("TEST_COMPUTER", "C", usage)
-    self.assertTrue(result)
-
-    github_issue.update_issue_body()
-    mock_patch.assert_called_once()
+      github_issue.update_issue_body()
+    self.assertEqual(len(server.body_patches()), 1)
 
   @patch('calculate_storage.psutil.disk_usage')
   @patch('calculate_storage.get_real_hostname')
@@ -150,19 +244,25 @@ class TestCalculateStorage(unittest.TestCase):
       calculate_storage.GitHubIssue("test_repo", 1, "test_token")
     self.assertIn("Failed to get issue body", str(context.exception))
 
-  @patch('calculate_storage.requests.patch')
-  def test_update_issue_body(self, mock_patch):
-    mock_patch.return_value.status_code = 200
-    with patch.object(calculate_storage.GitHubIssue, '_GitHubIssue__get_issue_body', return_value="Mocked body"):
-      issue = calculate_storage.GitHubIssue("test_repo", 1, "test_token")
-      issue.body = "Updated body"
+  def _single_row_issue(self):
+    usage = DiskUsage(total=100 * 1024**3, used=50 * 1024**3, free=50 * 1024**3, percent=50)
+    issue = calculate_storage.GitHubIssue("test_repo", 1, "test_token")
+    self.assertTrue(issue.update_storage_row("HOST", "C", usage))
+    return issue
+
+  def test_update_issue_body(self):
+    server = FakeIssueServer("| 🔴 | HOST | C | 99% | 1 GB (SSD) | <!-- calculate-storage#HOST#C -->")
+    with server.patched():
+      issue = self._single_row_issue()
       result = issue.update_issue_body()
-      self.assertTrue(result)
-    mock_patch.assert_called_once_with(
-      "https://api.github.com/repos/test_repo/issues/1",
-      headers={"Authorization": "token test_token"},
-      json={"body": "Mocked body"},
-      timeout=(5, 30)
+    self.assertTrue(result)
+    patches = server.body_patches()
+    self.assertEqual(len(patches), 1)
+    self.assertEqual(patches[0]["headers"], {"Authorization": "token test_token"})
+    self.assertEqual(patches[0]["timeout"], (5, 30))
+    self.assertEqual(
+      patches[0]["json"],
+      {"body": "| ✅ | HOST | C | 50.00 GB (50%) | 100.00 GB (SSD) | <!-- calculate-storage#HOST#C -->"}
     )
 
   @patch('calculate_storage.get_github_token', return_value="test_token")
@@ -190,27 +290,34 @@ class TestCalculateStorage(unittest.TestCase):
   @patch('calculate_storage.psutil.disk_usage', return_value=DiskUsage(total=100 * 1024, used=50 * 1024, free=50 * 1024, percent=50))
   @patch('calculate_storage.get_real_hostname', return_value="TEST_COMPUTER")
   @patch('calculate_storage.get_github_token', return_value="test_token")
-  @patch('calculate_storage.requests.patch', side_effect=calculate_storage.requests.exceptions.Timeout("secret detail"))
-  @patch('calculate_storage.requests.get')
-  def test_main_patch_timeout_returns_failure(self, mock_get, mock_patch, mock_get_github_token, mock_get_real_hostname, mock_disk_usage, mock_save_results):
-    mock_get.return_value.status_code = 200
-    mock_get.return_value.json.return_value = {
-      "body": "| ✅ | TEST_COMPUTER | C: | 50% | 100.00 KB (SSD) | <!-- calculate-storage#TEST_COMPUTER#C -->"
-    }
+  def test_main_patch_timeout_returns_failure(self, mock_get_github_token, mock_get_real_hostname, mock_disk_usage, mock_save_results):
+    server = FakeIssueServer(
+      "| ✅ | TEST_COMPUTER | C: | 50% | 100.00 KB (SSD) | <!-- calculate-storage#TEST_COMPUTER#C -->",
+      repo="book000/book000"
+    )
+
+    def intercept(server, method, url):
+      if method == "PATCH" and url == server.issue_url:
+        raise calculate_storage.requests.exceptions.Timeout("secret detail")
+
+    server.intercept = intercept
     tmpdir = tempfile.TemporaryDirectory()
     try:
       with patch.dict(os.environ, {"CALCULATE_STORAGE_LOG_DIR": tmpdir.name, "GITHUB_REPOSITORY": "book000/book000"}):
         with patch('sys.argv', ["calculate_storage.py", "1"]):
-          with self.assertLogs(level='ERROR') as log:
-            exit_status = calculate_storage.main()
+          with server.patched():
+            with self.assertLogs(level='ERROR') as log:
+              exit_status = calculate_storage.main()
       self.assertEqual(exit_status, 1)
       self.assertIn("GitHub API PATCH request failed (Timeout)", log.output[0])
       self.assertNotIn("secret detail", log.output[0])
-      mock_patch.assert_called_once_with(
-        "https://api.github.com/repos/book000/book000/issues/1",
-        headers={"Authorization": "token test_token"},
-        json={"body": "| ✅ | TEST_COMPUTER | C: | 50.00 KB (50%) | 100.00 KB (SSD) | <!-- calculate-storage#TEST_COMPUTER#C -->"},
-        timeout=(5, 30)
+      patches = server.body_patches()
+      self.assertEqual(len(patches), 2)
+      self.assertEqual(patches[0]["headers"], {"Authorization": "token test_token"})
+      self.assertEqual(patches[0]["timeout"], (5, 30))
+      self.assertEqual(
+        patches[0]["json"],
+        {"body": "| ✅ | TEST_COMPUTER | C: | 50.00 KB (50%) | 100.00 KB (SSD) | <!-- calculate-storage#TEST_COMPUTER#C -->"}
       )
     finally:
       self._cleanup_logging_handlers()
@@ -220,49 +327,51 @@ class TestCalculateStorage(unittest.TestCase):
   @patch('calculate_storage.psutil.disk_usage', return_value=DiskUsage(total=100 * 1024, used=50 * 1024, free=50 * 1024, percent=50))
   @patch('calculate_storage.get_real_hostname', return_value="TEST_COMPUTER")
   @patch('calculate_storage.get_github_token', return_value="test_token")
-  @patch('calculate_storage.requests.get')
-  def test_main_refresh_get_timeout_returns_failure(self, mock_get, mock_get_github_token, mock_get_real_hostname, mock_disk_usage, mock_save_results):
-    response = MagicMock()
-    response.status_code = 200
-    response.json.return_value = {
-      "body": "| ✅ | TEST_COMPUTER | C: | 50% | 100.00 KB (SSD) | <!-- calculate-storage#TEST_COMPUTER#C -->"
-    }
-    mock_get.side_effect = [response, calculate_storage.requests.exceptions.Timeout("secret detail")]
+  def test_main_refresh_get_timeout_returns_failure(self, mock_get_github_token, mock_get_real_hostname, mock_disk_usage, mock_save_results):
+    server = FakeIssueServer(
+      "| ✅ | TEST_COMPUTER | C: | 50% | 100.00 KB (SSD) | <!-- calculate-storage#TEST_COMPUTER#C -->",
+      repo="book000/book000"
+    )
+
+    def intercept(server, method, url):
+      if method == "GET" and url == server.issue_url and len(server.sent("GET", server.issue_url)) >= 2:
+        raise calculate_storage.requests.exceptions.Timeout("secret detail")
+
+    server.intercept = intercept
     tmpdir = tempfile.TemporaryDirectory()
     try:
       with patch.dict(os.environ, {"CALCULATE_STORAGE_LOG_DIR": tmpdir.name, "GITHUB_REPOSITORY": "book000/book000"}):
         with patch('sys.argv', ["calculate_storage.py", "1"]):
-          with self.assertLogs(level='ERROR') as log:
-            exit_status = calculate_storage.main()
+          with server.patched():
+            with self.assertLogs(level='ERROR') as log:
+              exit_status = calculate_storage.main()
       self.assertEqual(exit_status, 1)
       self.assertIn("GitHub API GET request failed (Timeout)", log.output[0])
       self.assertNotIn("secret detail", log.output[0])
-      self.assertEqual(mock_get.call_count, 2)
+      self.assertEqual(len(server.sent("GET", server.issue_url)), 3)
     finally:
       self._cleanup_logging_handlers()
       tmpdir.cleanup()
 
-  @patch('calculate_storage.requests.patch')
-  def test_update_issue_body_failure(self, mock_patch):
-    mock_patch.return_value.status_code = 400
-    mock_patch.return_value.text = "Bad Request"
-    with patch.object(calculate_storage.GitHubIssue, '_GitHubIssue__get_issue_body', return_value="Mocked body"):
-      issue = calculate_storage.GitHubIssue("test_repo", 1, "test_token")
-      issue.body = "Updated body"
-      with self.assertRaises(Exception) as context:
-        issue.update_issue_body()
-      self.assertIn("Failed to update issue body", str(context.exception))
+  def _assert_body_patch_status_raises(self, status, text):
+    server = FakeIssueServer("| 🔴 | HOST | C | 99% | 1 GB (SSD) | <!-- calculate-storage#HOST#C -->")
 
-  @patch('calculate_storage.requests.patch')
-  def test_update_issue_body_api_error(self, mock_patch):
-    mock_patch.return_value.status_code = 500
-    mock_patch.return_value.text = "Internal Server Error"
-    with patch.object(calculate_storage.GitHubIssue, '_GitHubIssue__get_issue_body', return_value="Mocked body"):
-      issue = calculate_storage.GitHubIssue("test_repo", 1, "test_token")
-      issue.body = "Updated body"
+    def intercept(server, method, url):
+      if method == "PATCH" and url == server.issue_url:
+        return server._response(status, text=text)
+
+    server.intercept = intercept
+    with server.patched():
+      issue = self._single_row_issue()
       with self.assertRaises(Exception) as context:
         issue.update_issue_body()
-      self.assertIn("Failed to update issue body", str(context.exception))
+    self.assertEqual(str(context.exception), f"Failed to update issue body: {text}")
+
+  def test_update_issue_body_failure(self):
+    self._assert_body_patch_status_raises(400, "Bad Request")
+
+  def test_update_issue_body_api_error(self):
+    self._assert_body_patch_status_raises(500, "Internal Server Error")
 
   def test_get_human_readable_size(self):
     with patch.object(calculate_storage.GitHubIssue, '_GitHubIssue__get_issue_body', return_value="Mocked body"):
@@ -286,7 +395,6 @@ class TestCalculateStorage(unittest.TestCase):
             "checkmark": "",
             "used": "",
             "size": "",
-            "raw": "",
             "drive_type": "SSD"
           }
         }
@@ -438,20 +546,12 @@ class TestCalculateStorage(unittest.TestCase):
     usage.total = 100 * 1024 * 1024 * 1024
     usage.percent = 50
 
-    responses = []
-    for body in bodies:
-      response = MagicMock()
-      response.status_code = 200
-      response.json.return_value = {"body": body}
-      responses.append(response)
-
-    with patch('calculate_storage.requests.get', side_effect=responses), \
-         patch('calculate_storage.requests.patch') as mock_patch:
-      mock_patch.return_value.status_code = 200
+    server = FakeIssueServer(bodies[-1], queued_bodies=bodies[:-1])
+    with server.patched():
       issue = calculate_storage.GitHubIssue("test_repo", 1, "test_token")
       self.assertTrue(issue.update_storage_row("HOST", "C", usage))
       issue.update_issue_body()
-      return mock_patch.call_args.kwargs["json"]["body"]
+    return server.body_patches()[-1]["json"]["body"]
 
   def test_update_issue_body_keeps_marker_row_with_wrong_column_count(self):
     valid = "| 🔴 | HOST | C | 99% | 1 GB (SSD) | <!-- calculate-storage#HOST#C -->"
@@ -513,20 +613,520 @@ class TestCalculateStorage(unittest.TestCase):
     body = f"{first}\n{second}"
     usage = DiskUsage(total=100 * 1024**3, used=50 * 1024**3, free=50 * 1024**3, percent=50)  # noqa: E501
 
-    with patch.object(calculate_storage.GitHubIssue, '_GitHubIssue__get_issue_body',  # noqa: E501
-                      side_effect=[body, body, f"{fresh_first}\n{second}"]), \
-         patch('calculate_storage.requests.patch') as mock_patch:
-      mock_patch.return_value.status_code = 200  # noqa: E111
-      issue = calculate_storage.GitHubIssue("test_repo", 1, "test_token")  # noqa: E111,E501
-      self.assertTrue(issue.update_storage_row("HOST", "C", usage))  # noqa: E111,E501
-      self.assertTrue(issue.update_storage_row("HOST", "D", usage))  # noqa: E111,E501
-      self.assertFalse(issue.update_storage_row("HOST", "E", usage))  # noqa: E111,E501
-      issue.update_issue_body()  # noqa: E111
-      patched = mock_patch.call_args.kwargs["json"]["body"]  # noqa: E111
-      self.assertIn("50.00 GB (50%) | 100.00 GB (SSD)", patched)  # noqa: E111
-      self.assertIn("50.00 GB (50%) | 100.00 GB (HDD)", patched)  # noqa: E111
-      issue.update_issue_body()  # noqa: E111
-      self.assertEqual(mock_patch.call_args.kwargs["json"]["body"], f"{fresh_first}\n{second}")  # noqa: E111,E501
+    server = FakeIssueServer(body)
+    with server.patched():
+      issue = calculate_storage.GitHubIssue("test_repo", 1, "test_token")
+      self.assertTrue(issue.update_storage_row("HOST", "C", usage))
+      self.assertTrue(issue.update_storage_row("HOST", "D", usage))
+      self.assertFalse(issue.update_storage_row("HOST", "E", usage))
+      issue.update_issue_body()
+      patched = server.body_patches()[-1]["json"]["body"]
+      self.assertIn("50.00 GB (50%) | 100.00 GB (SSD)", patched)
+      self.assertIn("50.00 GB (50%) | 100.00 GB (HDD)", patched)
+      self.assertEqual(issue.dirty_rows, set())
+      writes_after_first_update = len(server.comment_writes())
+      server.body = f"{fresh_first}\n{second}"
+      issue.update_issue_body()
+      self.assertEqual(len(server.comment_writes()), writes_after_first_update)
+      self.assertEqual(issue.dirty_rows, set())
+
+ROW_C = "| 🔴 | HOST | C | 99% | 1 GB (SSD) | <!-- calculate-storage#HOST#C -->"
+RECORD_MARKER_C = "<!-- calculate-storage-record#HOST#C -->"
+RECORD_C = RECORD_MARKER_C + '\n{"checkmark": "✅", "used": "50.00 GB (50%)", "size": "100.00 GB"}'
+OLD_TIMESTAMP = "2026-01-01T00:00:00Z"
+
+class TestRecordComments(unittest.TestCase):
+  def _issue(self, server):
+    with server.patched():
+      return calculate_storage.GitHubIssue("test_repo", 1, "test_token")
+
+  def _upsert(self, server):
+    usage = DiskUsage(total=100 * 1024**3, used=50 * 1024**3, free=50 * 1024**3, percent=50)
+    with server.patched():
+      issue = calculate_storage.GitHubIssue("test_repo", 1, "test_token")
+      self.assertTrue(issue.update_storage_row("HOST", "C", usage))
+      issue._GitHubIssue__upsert_records()
+
+  def test_upsert_creates_record_comment(self):
+    server = FakeIssueServer(ROW_C)
+
+    self._upsert(server)
+
+    writes = server.comment_writes()
+    self.assertEqual(len(writes), 1)
+    self.assertEqual(writes[0]["method"], "POST")
+    self.assertEqual(writes[0]["url"], f"{server.issue_url}/comments")
+    self.assertEqual(writes[0]["json"], {"body": RECORD_C})
+    self.assertEqual(writes[0]["headers"], {"Authorization": "token test_token"})
+    self.assertEqual(writes[0]["timeout"], (5, 30))
+    self.assertEqual(server.body_patches(), [])
+
+  def test_upsert_edits_existing_record_instead_of_creating_another(self):
+    old = RECORD_MARKER_C + '\n{"checkmark": "🔴", "used": "99.00 GB (99%)", "size": "100.00 GB"}'
+    server = FakeIssueServer(ROW_C, comments=[{"id": 7, "body": old, "updated_at": OLD_TIMESTAMP}])
+
+    self._upsert(server)
+
+    writes = server.comment_writes()
+    self.assertEqual(len(writes), 1)
+    self.assertEqual(writes[0]["method"], "PATCH")
+    self.assertEqual(writes[0]["url"], f"{server.comment_url_prefix}7")
+    self.assertEqual(writes[0]["json"], {"body": RECORD_C})
+
+  def test_upsert_writes_nothing_when_record_values_are_identical(self):
+    for name, body in (("exact", RECORD_C), ("crlf", RECORD_C.replace("\n", "\r\n"))):
+      with self.subTest(name):
+        server = FakeIssueServer(ROW_C, comments=[{"id": 7, "body": body, "updated_at": OLD_TIMESTAMP}])
+
+        self._upsert(server)
+
+        self.assertEqual(server.comment_writes(), [])
+
+  def test_upsert_writes_records_only_for_dirty_rows(self):
+    other = "| ✅ | OTHER | E | 10.00 GB (10%) | 100.00 GB (HDD) | <!-- calculate-storage#OTHER#E -->"
+    server = FakeIssueServer(f"{ROW_C}\n{other}")
+
+    self._upsert(server)
+
+    self.assertEqual([w["json"]["body"] for w in server.comment_writes()], [RECORD_C])
+
+  def test_list_comments_follows_pagination(self):
+    for count, expected_pages in ((120, [1, 2]), (100, [1, 2])):
+      with self.subTest(count=count):
+        comments = [{"id": i, "body": f"c{i}", "updated_at": OLD_TIMESTAMP} for i in range(1, count + 1)]
+        server = FakeIssueServer(ROW_C, comments=comments)
+        issue = self._issue(server)
+
+        with server.patched():
+          listed = issue._GitHubIssue__list_comments()
+
+        self.assertEqual([c["id"] for c in listed], list(range(1, count + 1)))
+        params = [r["params"] for r in server.sent("GET", f"{server.issue_url}/comments")]
+        self.assertEqual(params, [{"per_page": 100, "page": page} for page in expected_pages])
+
+  def test_list_comments_drops_comments_without_integer_id(self):
+    comments = [
+      {"id": "5", "body": "a", "updated_at": OLD_TIMESTAMP},
+      {"id": True, "body": "b", "updated_at": OLD_TIMESTAMP},
+      {"id": 6, "body": "c", "updated_at": OLD_TIMESTAMP},
+    ]
+    server = FakeIssueServer(ROW_C, comments=comments)
+    issue = self._issue(server)
+
+    with server.patched():
+      listed = issue._GitHubIssue__list_comments()
+
+    self.assertEqual([c["id"] for c in listed], [6])
+
+  def test_list_comments_failure_names_the_operation(self):
+    server = FakeIssueServer(ROW_C)
+    issue = self._issue(server)
+    server.intercept = lambda s, method, url: s._response(500, text="boom") if url.endswith("/comments") else None
+
+    with server.patched():
+      with self.assertRaises(Exception) as context:
+        issue._GitHubIssue__list_comments()
+
+    self.assertEqual(str(context.exception), "Failed to list issue comments: boom")
+
+  def _find(self, comments, keys=(("HOST", "C"),)):
+    issue = self._issue(FakeIssueServer(ROW_C))
+    return issue._GitHubIssue__find_records([{"author_association": "OWNER", **c} for c in comments], set(keys))
+
+  def test_records_from_untrusted_authors_are_ignored(self):
+    for association in ("NONE", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "MANNEQUIN", None):
+      with self.subTest(association):
+        comment = {"id": 7, "body": RECORD_C, "updated_at": OLD_TIMESTAMP, "author_association": association}
+
+        self.assertEqual(self._find([comment]), {})
+
+  def test_records_from_every_trusted_association_are_used(self):
+    for association in ("OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"):
+      with self.subTest(association):
+        comment = {"id": 7, "body": RECORD_C, "updated_at": OLD_TIMESTAMP, "author_association": association}
+
+        self.assertEqual(list(self._find([comment])), [("HOST", "C")])
+
+  def test_upsert_creates_its_own_record_instead_of_editing_an_untrusted_lookalike(self):
+    forged = {"id": 7, "body": RECORD_C.replace("50.00", "1.00"), "updated_at": "2026-12-01T00:00:00Z", "author_association": "NONE"}
+    server = FakeIssueServer(ROW_C, comments=[forged])
+
+    self._upsert(server)
+
+    writes = server.comment_writes()
+    self.assertEqual([w["method"] for w in writes], ["POST"])
+    self.assertEqual(writes[0]["json"], {"body": RECORD_C})
+
+  def test_find_records_returns_validated_values(self):
+    found = self._find([{"id": 7, "body": RECORD_C.replace("\n", "\r\n"), "updated_at": OLD_TIMESTAMP}])
+
+    self.assertEqual(found, {("HOST", "C"): {"id": 7, "values": {"checkmark": "✅", "used": "50.00 GB (50%)", "size": "100.00 GB"}}})
+
+  def test_find_records_skips_invalid_records_and_names_only_the_marker(self):
+    valid = '{"checkmark": "✅", "used": "50.00 GB (50%)", "size": "100.00 GB"}'
+    invalid_bodies = {
+      "invalid json": "{not json",
+      "extra key": '{"checkmark": "✅", "used": "50.00 GB (50%)", "size": "100.00 GB", "x": "y"}',
+      "missing key": '{"checkmark": "✅", "used": "50.00 GB (50%)"}',
+      "non-string value": '{"checkmark": "✅", "used": 50, "size": "100.00 GB"}',
+      "bad checkmark": '{"checkmark": "OK", "used": "50.00 GB (50%)", "size": "100.00 GB"}',
+      "bad used": '{"checkmark": "✅", "used": "lots", "size": "100.00 GB"}',
+      "bad size": '{"checkmark": "✅", "used": "50.00 GB (50%)", "size": "100 GB (SSD)"}',
+      "used ends with newline": '{"checkmark": "✅", "used": "50.00 GB (50%)\\n", "size": "100.00 GB"}',
+      "size ends with newline": '{"checkmark": "✅", "used": "50.00 GB (50%)", "size": "100.00 GB\\n"}',
+      "not an object": "[1, 2, 3]",
+      "oversize": valid + " " * 1100,
+    }
+    for name, payload in invalid_bodies.items():
+      with self.subTest(name):
+        comments = [{"id": 7, "body": f"{RECORD_MARKER_C}\n{payload}", "updated_at": OLD_TIMESTAMP}]
+
+        with self.assertLogs(level="WARNING") as log:
+          found = self._find(comments)
+
+        self.assertEqual(found, {})
+        self.assertEqual(log.output, ["WARNING:root:Skipped invalid record HOST#C"])
+
+  def test_find_records_skips_record_that_exhausts_the_json_parser_stack(self):
+    comments = [{"id": 7, "body": f"{RECORD_MARKER_C}\n{'[' * 500}", "updated_at": OLD_TIMESTAMP}]
+
+    with patch("calculate_storage.json.loads", side_effect=RecursionError("maximum recursion depth exceeded")):
+      with self.assertLogs(level="WARNING") as log:
+        found = self._find(comments)
+
+    self.assertEqual(found, {})
+    self.assertEqual(log.output, ["WARNING:root:Skipped invalid record HOST#C"])
+
+  def test_find_records_picks_latest_updated_at_then_highest_id(self):
+    def comment(comment_id, updated_at, used):
+      body = f'{RECORD_MARKER_C}\n{{"checkmark": "✅", "used": "{used}", "size": "100.00 GB"}}'
+      return {"id": comment_id, "body": body, "updated_at": updated_at}
+
+    found = self._find([
+      comment(9, "2026-01-01T00:00:01Z", "1.00 GB (1%)"),
+      comment(3, "2026-01-01T00:00:02Z", "2.00 GB (2%)"),
+      comment(5, "2026-01-01T00:00:02Z", "3.00 GB (3%)"),
+      comment(8, "2026-01-01T00:00:00Z", "4.00 GB (4%)"),
+    ])
+
+    self.assertEqual(found[("HOST", "C")]["id"], 5)
+    self.assertEqual(found[("HOST", "C")]["values"]["used"], "3.00 GB (3%)")
+
+  def test_find_records_does_not_fall_back_to_older_valid_record_when_winner_is_invalid(self):
+    comments = [
+      {"id": 1, "body": RECORD_C, "updated_at": "2026-01-01T00:00:00Z"},
+      {"id": 2, "body": f"{RECORD_MARKER_C}\n{{bad", "updated_at": "2026-01-01T00:00:01Z"},
+    ]
+
+    with self.assertLogs(level="WARNING"):
+      found = self._find(comments)
+
+    self.assertEqual(found, {})
+
+  def test_find_records_ignores_lookalike_markers(self):
+    payload = '{"checkmark": "✅", "used": "50.00 GB (50%)", "size": "100.00 GB"}'
+    lookalikes = [
+      "<!-- calculate-storage-record#HOST#D -->",
+      "<!-- calculate-storage-record#OTHER#C -->",
+      "<!-- calculate-storage-record#HOST#C --> extra",
+      "text <!-- calculate-storage-record#HOST#C -->",
+      "<!-- calculate-storage#HOST#C -->",
+      "<!--calculate-storage-record#HOST#C-->",
+    ]
+    comments = [
+      {"id": i, "body": f"{marker}\n{payload}", "updated_at": OLD_TIMESTAMP} for i, marker in enumerate(lookalikes, start=1)
+    ]
+    comments.append({"id": 99, "body": f"intro\n{RECORD_MARKER_C}\n{payload}", "updated_at": OLD_TIMESTAMP})
+
+    self.assertEqual(self._find(comments), {})
+
+MINE = "| ✅ | HOST | C | 50.00 GB (50%) | 100.00 GB (SSD) | <!-- calculate-storage#HOST#C -->"
+OTHER_STALE = "| ✅ | OTHER | E | 20.00 GB (20%) | 100.00 GB (HDD) | <!-- calculate-storage#OTHER#E -->"
+OTHER_HEALED = "| ✅ | OTHER | E | 80.00 GB (80%) | 100.00 GB (HDD) | <!-- calculate-storage#OTHER#E -->"
+OTHER_RECORD = (
+  "<!-- calculate-storage-record#OTHER#E -->\n"
+  '{"checkmark": "✅", "used": "80.00 GB (80%)", "size": "100.00 GB"}'
+)
+ISSUE_FAILURE = "1 row(s) could not be confirmed in the Issue body after 3 attempts"
+
+def other_comment(body=OTHER_RECORD):
+  return {"id": 50, "body": body, "updated_at": OLD_TIMESTAMP}
+
+def lose_body_patches(server, method, url):
+  if method == "PATCH" and url == server.issue_url:
+    return server._response(200, {"body": server.body})
+
+class TestUpdateFlow(unittest.TestCase):
+  def _update(self, server):
+    usage = DiskUsage(total=100 * 1024**3, used=50 * 1024**3, free=50 * 1024**3, percent=50)
+    with server.patched():
+      issue = calculate_storage.GitHubIssue("test_repo", 1, "test_token")
+      self.assertTrue(issue.update_storage_row("HOST", "C", usage))
+      return issue, issue.update_issue_body()
+
+  def test_single_host_run_writes_record_before_body_and_confirms_by_rereading(self):
+    server = FakeIssueServer(ROW_C)
+
+    issue, result = self._update(server)
+
+    self.assertTrue(result)
+    comments_url = f"{server.issue_url}/comments"
+    self.assertEqual(
+      [(r["method"], r["url"]) for r in server.requests],
+      [
+        ("GET", server.issue_url),
+        ("GET", comments_url),
+        ("POST", comments_url),
+        ("GET", server.issue_url),
+        ("GET", comments_url),
+        ("PATCH", server.issue_url),
+        ("GET", server.issue_url),
+        ("GET", comments_url),
+      ]
+    )
+    self.assertEqual(server.body, MINE)
+    self.assertEqual(issue.dirty_rows, set())
+    self.assertEqual(server.sleeps(), [])
+
+  def test_rerun_with_matching_body_and_record_writes_nothing(self):
+    server = FakeIssueServer(MINE, comments=[{"id": 7, "body": RECORD_C, "updated_at": OLD_TIMESTAMP}])
+
+    _, result = self._update(server)
+
+    self.assertTrue(result)
+    self.assertEqual(server.comment_writes(), [])
+    self.assertEqual(server.body_patches(), [])
+
+  def test_other_hosts_row_is_healed_from_its_record_and_other_lines_are_kept(self):
+    body = f"header\n\n{ROW_C}\nmiddle text\n{OTHER_STALE}\nfooter"
+    server = FakeIssueServer(body, comments=[other_comment()])
+
+    with self.assertLogs(level="INFO") as log:
+      self._update(server)
+
+    self.assertEqual(server.body_patches()[0]["json"]["body"], f"header\n\n{MINE}\nmiddle text\n{OTHER_HEALED}\nfooter")
+    self.assertIn("INFO:root:Healed row OTHER#E", log.output)
+    self.assertEqual(len(server.body_patches()), 1)
+
+  def test_heal_preserves_crlf_line_endings(self):
+    server = FakeIssueServer(f"header\r\n{ROW_C}\r\n{OTHER_STALE}\r\nfooter", comments=[other_comment()])
+
+    self._update(server)
+
+    self.assertEqual(server.body_patches()[0]["json"]["body"], f"header\r\n{MINE}\r\n{OTHER_HEALED}\r\nfooter")
+
+  def test_crlf_body_with_matching_rows_needs_no_body_patch(self):
+    server = FakeIssueServer(f"header\r\n{MINE}\r\nfooter", comments=[{"id": 7, "body": RECORD_C, "updated_at": OLD_TIMESTAMP}])
+
+    _, result = self._update(server)
+
+    self.assertTrue(result)
+    self.assertEqual(server.body_patches(), [])
+
+  def test_lost_body_patch_is_retried_until_it_sticks(self):
+    server = FakeIssueServer(ROW_C)
+    server.intercept = lambda s, method, url: lose_body_patches(s, method, url) if len(s.body_patches()) == 1 else None
+
+    _, result = self._update(server)
+
+    self.assertTrue(result)
+    self.assertEqual(len(server.body_patches()), 2)
+    self.assertEqual(server.body, MINE)
+
+  def test_retry_waits_a_jittered_interval_between_body_writes_and_rereads_afterwards(self):
+    server = FakeIssueServer(ROW_C)
+    server.intercept = lambda s, method, url: lose_body_patches(s, method, url) if len(s.body_patches()) == 1 else None
+    comments_url = f"{server.issue_url}/comments"
+
+    self._update(server)
+
+    first_write = next(i for i, r in enumerate(server.requests) if r["method"] == "PATCH" and r["url"] == server.issue_url)
+    self.assertEqual(
+      [(r["method"], r["url"]) for r in server.requests[first_write:]],
+      [
+        ("PATCH", server.issue_url),
+        ("GET", server.issue_url),
+        ("GET", comments_url),
+        ("SLEEP", 0.75),
+        ("GET", server.issue_url),
+        ("GET", comments_url),
+        ("PATCH", server.issue_url),
+        ("GET", server.issue_url),
+        ("GET", comments_url),
+      ]
+    )
+    server.uniform.assert_called_once_with(0.5, 1.5)
+
+  def test_retry_wait_grows_with_the_attempt_number(self):
+    server = FakeIssueServer(ROW_C)
+    server.intercept = lambda s, method, url: lose_body_patches(s, method, url) if len(s.body_patches()) <= 2 else None
+
+    _, result = self._update(server)
+
+    self.assertTrue(result)
+    self.assertEqual(len(server.body_patches()), 3)
+    self.assertEqual(server.sleeps(), [0.75, 1.5])
+
+  def test_update_fails_after_the_extra_attempt_when_all_body_patches_are_lost(self):
+    server = FakeIssueServer(ROW_C)
+    server.intercept = lose_body_patches
+
+    with self.assertRaises(calculate_storage.IssueUpdateError) as context:
+      self._update(server)
+
+    self.assertEqual(str(context.exception), ISSUE_FAILURE)
+    self.assertEqual(len(server.body_patches()), 6)
+    self.assertEqual(len(server.sent("GET", server.issue_url)), 13)
+    self.assertEqual(server.sleeps(), [0.75, 1.5, 3.0, 0.75, 1.5])
+    self.assertEqual(server.requests[-1]["method"], "GET")
+    self.assertEqual(server.requests[-1]["url"], f"{server.issue_url}/comments")
+
+  def test_extra_full_attempt_after_a_longer_wait_can_still_succeed(self):
+    server = FakeIssueServer(ROW_C)
+    server.intercept = lambda s, method, url: lose_body_patches(s, method, url) if len(s.body_patches()) <= 3 else None
+
+    _, result = self._update(server)
+
+    self.assertTrue(result)
+    self.assertEqual(len(server.body_patches()), 4)
+    self.assertEqual(server.sleeps(), [0.75, 1.5, 3.0])
+    self.assertEqual(server.body, MINE)
+
+  def test_a_failed_request_gets_the_extra_attempt_too(self):
+    server = FakeIssueServer(ROW_C)
+
+    def intercept(server, method, url):
+      if method == "POST" and len(server.sent("POST")) == 1:
+        raise calculate_storage.requests.exceptions.ConnectionError("secret detail")
+
+    server.intercept = intercept
+
+    with self.assertLogs(level="WARNING") as log:
+      _, result = self._update(server)
+
+    self.assertTrue(result)
+    self.assertEqual(server.sleeps(), [3.0])
+    self.assertEqual(server.body, MINE)
+    self.assertEqual(log.output, ["WARNING:root:Issue update failed (GitHubRequestError), retrying once after a longer wait"])
+
+  def test_mismatch_on_another_hosts_row_alone_does_not_fail_the_run(self):
+    server = FakeIssueServer(f"{MINE}\n{OTHER_STALE}", comments=[{"id": 7, "body": RECORD_C, "updated_at": OLD_TIMESTAMP}, other_comment()])
+    server.intercept = lose_body_patches
+
+    _, result = self._update(server)
+
+    self.assertTrue(result)
+    self.assertEqual(len(server.body_patches()), 3)
+
+  def test_own_row_without_a_valid_record_at_the_last_read_is_unconfirmed(self):
+    server = FakeIssueServer(ROW_C)
+    comments_url = f"{server.issue_url}/comments"
+    server.intercept = lambda s, method, url: s._response(200, []) if method == "GET" and url == comments_url and len(s.sent("GET", url)) >= 2 else None
+
+    with self.assertRaises(calculate_storage.IssueUpdateError) as context:
+      self._update(server)
+
+    self.assertEqual(str(context.exception), "1 row(s) could not be confirmed in the Issue body after 3 attempts")
+    self.assertEqual(server.body_patches(), [])
+
+  def test_invalid_record_leaves_the_other_hosts_row_unchanged(self):
+    bad = other_comment("<!-- calculate-storage-record#OTHER#E -->\n{bad")
+    server = FakeIssueServer(f"{MINE}\n{OTHER_STALE}", comments=[{"id": 7, "body": RECORD_C, "updated_at": OLD_TIMESTAMP}, bad])
+
+    with self.assertLogs(level="WARNING") as log:
+      _, result = self._update(server)
+
+    self.assertTrue(result)
+    self.assertEqual(server.body_patches(), [])
+    self.assertIn("WARNING:root:Skipped invalid record OTHER#E", log.output)
+
+  def test_record_without_a_body_row_does_not_add_a_row(self):
+    ghost = other_comment("<!-- calculate-storage-record#GHOST#Z -->\n" + OTHER_RECORD.split("\n", 1)[1])
+    server = FakeIssueServer(ROW_C, comments=[ghost])
+
+    self._update(server)
+
+    self.assertEqual(server.body, MINE)
+
+  def test_dirty_row_missing_from_the_body_is_logged_and_does_not_fail(self):
+    server = FakeIssueServer("no rows here", queued_bodies=[ROW_C])
+
+    with self.assertLogs(level="WARNING") as log:
+      _, result = self._update(server)
+
+    self.assertTrue(result)
+    self.assertEqual(server.body_patches(), [])
+    self.assertEqual(log.output, ["WARNING:root:Row HOST#C was not found in the Issue body"])
+
+  def test_unparsed_marker_rows_and_plain_lines_stay_byte_identical(self):
+    malformed = "Malformed | with | incorrect | format <!-- calculate-storage#HOST#D -->"
+    invalid_size = "| ✅ | HOST | E | 50% | Invalid Size Format | <!-- calculate-storage#HOST#E -->"
+    body = f"  header  \n\n{ROW_C}\n{malformed}\n{invalid_size}\ntrailing \n"
+    server = FakeIssueServer(body)
+
+    self._update(server)
+
+    self.assertEqual(server.body, f"  header  \n\n{MINE}\n{malformed}\n{invalid_size}\ntrailing \n")
+
+  def test_record_post_failure_stops_before_any_body_patch(self):
+    server = FakeIssueServer(ROW_C)
+
+    def intercept(server, method, url):
+      if method == "POST":
+        raise calculate_storage.requests.exceptions.ConnectionError("secret detail")
+
+    server.intercept = intercept
+
+    with self.assertRaises(calculate_storage.GitHubRequestError) as context:
+      self._update(server)
+
+    self.assertEqual(str(context.exception), "POST request failed (ConnectionError)")
+    self.assertEqual(server.body_patches(), [])
+    self.assertEqual(len(server.sent("POST")), 2)
+    self.assertEqual(server.sleeps(), [3.0])
+
+  def _run_main(self, server):
+    tmpdir = tempfile.TemporaryDirectory()
+    try:
+      with patch.dict(os.environ, {"CALCULATE_STORAGE_LOG_DIR": tmpdir.name, "GITHUB_REPOSITORY": "test_repo"}), \
+           patch('sys.argv', ["calculate_storage.py", "1"]), \
+           patch('calculate_storage.get_github_token', return_value="test_token"), \
+           patch('calculate_storage.get_real_hostname', return_value="HOST"), \
+           patch('calculate_storage.save_results'), \
+           patch('calculate_storage.psutil.disk_usage', return_value=DiskUsage(total=100 * 1024**3, used=50 * 1024**3, free=50 * 1024**3, percent=50)), \
+           server.patched(), \
+           self.assertLogs(level="ERROR") as log:
+        return calculate_storage.main(), log.output
+    finally:
+      root_logger = calculate_storage.logging.getLogger()
+      for handler in list(root_logger.handlers):
+        root_logger.removeHandler(handler)
+        handler.close()
+      tmpdir.cleanup()
+
+  def test_main_returns_1_when_rows_cannot_be_confirmed(self):
+    server = FakeIssueServer(ROW_C)
+    server.intercept = lose_body_patches
+
+    exit_status, output = self._run_main(server)
+
+    self.assertEqual(exit_status, 1)
+    self.assertEqual(output, [f"ERROR:root:Failed to confirm Issue update: {ISSUE_FAILURE}"])
+
+  def test_main_returns_1_when_the_record_cannot_be_written(self):
+    server = FakeIssueServer(ROW_C)
+
+    def intercept(server, method, url):
+      if method == "POST":
+        raise calculate_storage.requests.exceptions.ConnectionError("secret detail")
+
+    server.intercept = intercept
+
+    exit_status, output = self._run_main(server)
+
+    self.assertEqual(exit_status, 1)
+    self.assertEqual(output, ["ERROR:root:GitHub API POST request failed (ConnectionError)"])
+    self.assertEqual(server.body_patches(), [])
 
 if __name__ == "__main__":
   unittest.main()
