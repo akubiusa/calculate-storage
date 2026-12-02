@@ -1,15 +1,18 @@
 import datetime
 import json
+import random
 import re
 import sys
 import os
 import socket
+import time
 import psutil
 import requests
 import logging
 
 GITHUB_REQUEST_TIMEOUT = (5, 30)
 MAX_UPDATE_ATTEMPTS = 3
+RETRY_WAIT_SECONDS = (0.5, 2.0)
 COMMENTS_PER_PAGE = 100
 RECORD_MAX_BYTES = 1024
 RECORD_CHECKMARKS = ("✅", "🔴")
@@ -153,6 +156,7 @@ class GitHubIssue:
     self.__upsert_records()
 
     patches = 0
+    waited = False
     while True:
       self.body = self.__get_issue_body()
       lines = self.body.split("\n")
@@ -172,6 +176,11 @@ class GitHubIssue:
       unconfirmed = {key for key in self.dirty_rows if key in keys and (key not in records or key in out_of_sync)}
       if not rewrites or patches == MAX_UPDATE_ATTEMPTS:
         break
+      if patches > 0 and not waited:
+        # Re-read after the wait: a write built from a pre-wait read would reopen the collision window.
+        time.sleep(random.uniform(*RETRY_WAIT_SECONDS))
+        waited = True
+        continue
 
       for index in rewrites:
         key = (parsed[index]["computer_name"], parsed[index]["drive"])
@@ -181,6 +190,7 @@ class GitHubIssue:
       self.__send("PATCH", self.__issue_url(), 200, "Failed to update issue body", json={"body": new_body})
       self.body = new_body
       patches += 1
+      waited = False
 
     if unconfirmed:
       raise IssueUpdateError(f"{len(unconfirmed)} row(s) could not be confirmed in the Issue body after {MAX_UPDATE_ATTEMPTS} attempts")

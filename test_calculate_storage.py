@@ -1,3 +1,4 @@
+import contextlib
 import datetime
 import unittest
 from unittest.mock import patch, MagicMock
@@ -77,8 +78,20 @@ class FakeIssueServer:
   def post(self, url, **kwargs):
     return self._handle("POST", url, kwargs)
 
+  @contextlib.contextmanager
   def patched(self):
-    return patch.multiple("calculate_storage.requests", get=self.get, patch=self.patch, post=self.post)
+    def record_sleep(seconds):
+      self.requests.append({"method": "SLEEP", "url": seconds})
+
+    with patch.multiple("calculate_storage.requests", get=self.get, patch=self.patch, post=self.post), \
+         patch("calculate_storage.time.sleep", side_effect=record_sleep) as sleep, \
+         patch("calculate_storage.random.uniform", side_effect=lambda low, high: high) as uniform:
+      self.sleep = sleep
+      self.uniform = uniform
+      yield
+
+  def sleeps(self):
+    return [r["url"] for r in self.requests if r["method"] == "SLEEP"]
 
   def sent(self, method, url=None):
     return [r for r in self.requests if r["method"] == method and (url is None or r["url"] == url)]
@@ -848,6 +861,7 @@ class TestUpdateFlow(unittest.TestCase):
     )
     self.assertEqual(server.body, MINE)
     self.assertEqual(issue.dirty_rows, set())
+    self.assertEqual(server.sleeps(), [])
 
   def test_rerun_with_matching_body_and_record_writes_nothing(self):
     server = FakeIssueServer(MINE, comments=[{"id": 7, "body": RECORD_C, "updated_at": OLD_TIMESTAMP}])
@@ -894,6 +908,31 @@ class TestUpdateFlow(unittest.TestCase):
     self.assertEqual(len(server.body_patches()), 2)
     self.assertEqual(server.body, MINE)
 
+  def test_retry_waits_a_jittered_interval_between_body_writes_and_rereads_afterwards(self):
+    server = FakeIssueServer(ROW_C)
+    server.intercept = lambda s, method, url: lose_body_patches(s, method, url) if len(s.body_patches()) == 1 else None
+    comments_url = f"{server.issue_url}/comments"
+
+    self._update(server)
+
+    first_write = next(i for i, r in enumerate(server.requests) if r["method"] == "PATCH" and r["url"] == server.issue_url)
+    self.assertEqual(
+      [(r["method"], r["url"]) for r in server.requests[first_write:]],
+      [
+        ("PATCH", server.issue_url),
+        ("GET", server.issue_url),
+        ("GET", comments_url),
+        ("SLEEP", 2.0),
+        ("GET", server.issue_url),
+        ("GET", comments_url),
+        ("PATCH", server.issue_url),
+        ("GET", server.issue_url),
+        ("GET", comments_url),
+      ]
+    )
+    server.uniform.assert_called_once_with(*calculate_storage.RETRY_WAIT_SECONDS)
+    self.assertEqual(calculate_storage.RETRY_WAIT_SECONDS, (0.5, 2.0))
+
   def test_update_fails_after_three_lost_body_patches(self):
     server = FakeIssueServer(ROW_C)
     server.intercept = lose_body_patches
@@ -903,7 +942,10 @@ class TestUpdateFlow(unittest.TestCase):
 
     self.assertEqual(str(context.exception), ISSUE_FAILURE)
     self.assertEqual(len(server.body_patches()), 3)
-    self.assertEqual(len(server.sent("GET", server.issue_url)), 5)
+    self.assertEqual(len(server.sent("GET", server.issue_url)), 7)
+    self.assertEqual(server.sleeps(), [2.0, 2.0])
+    self.assertEqual(server.requests[-1]["method"], "GET")
+    self.assertEqual(server.requests[-1]["url"], f"{server.issue_url}/comments")
 
   def test_mismatch_on_another_hosts_row_alone_does_not_fail_the_run(self):
     server = FakeIssueServer(f"{MINE}\n{OTHER_STALE}", comments=[{"id": 7, "body": RECORD_C, "updated_at": OLD_TIMESTAMP}, other_comment()])

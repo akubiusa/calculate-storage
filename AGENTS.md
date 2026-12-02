@@ -38,7 +38,7 @@ Managed rows are `| mark | computer | drive | used | size (type) | <!-- calculat
 
 - The marker's `drive` is what is passed to `psutil.disk_usage()`; it can differ from the displayed drive column.
 - Rows without a marker are kept as is. Marker rows that fail parsing (not 7 `|`-separated parts, or an invalid size column) are not loaded or updated, and are kept unchanged when the body is rewritten. Keep parsing and regeneration consistent when changing `row_regex` or `size_regex`.
-- `update_issue_body()` first upserts one record comment per updated row (`<!-- calculate-storage-record#<computer_name>#<drive> -->` plus a JSON line with checkmark, used and size, written only by the owning host), then repeatedly re-reads the body and comments, rewrites every managed row that differs from its record, and writes the body (at most 3 writes), raising `IssueUpdateError` (exit status 1) when the host's own rows are still unconfirmed.
+- `update_issue_body()` first upserts one record comment per updated row (`<!-- calculate-storage-record#<computer_name>#<drive> -->` plus a JSON line with checkmark, used and size, written only by the owning host), then repeatedly re-reads the body and comments, rewrites every managed row that differs from its record, and writes the body (at most 3 writes, with no wait before the first write; when a read after a write still shows rows out of sync, it sleeps a random 0.5 to 2.0 seconds (`RETRY_WAIT_SECONDS`) and re-reads before the next write), raising `IssueUpdateError` (exit status 1) when the host's own rows are still unconfirmed.
 
 ## Conventions
 
