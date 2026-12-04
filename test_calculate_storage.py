@@ -165,30 +165,20 @@ class TestCalculateStorage(unittest.TestCase):
 
   @patch('calculate_storage.is_valid_issue_number', return_value=False)
   def test_main_invalid_issue_number(self, mock_is_valid_issue_number):
-    tmpdir = tempfile.TemporaryDirectory()
-    try:
-      with patch.dict(os.environ, {"CALCULATE_STORAGE_LOG_DIR": tmpdir.name}):
-        with patch('sys.argv', ["calculate_storage.py", "invalid"]):
-          with self.assertLogs(level='INFO') as log:
-            exit_status = calculate_storage.main()
-            self.assertTrue(any("Invalid issue number" in message for message in log.output))
-      self.assertEqual(exit_status, 1)
-    finally:
-      self._cleanup_logging_handlers()
-      tmpdir.cleanup()
+    with patch('calculate_storage.setup_logging', return_value="unused.log"):
+      with patch('sys.argv', ["calculate_storage.py", "invalid"]):
+        with self.assertLogs(level='INFO') as log:
+          exit_status = calculate_storage.main()
+          self.assertTrue(any("Invalid issue number" in message for message in log.output))
+    self.assertEqual(exit_status, 1)
 
   def test_main_missing_issue_number(self):
-    tmpdir = tempfile.TemporaryDirectory()
-    try:
-      with patch.dict(os.environ, {"CALCULATE_STORAGE_LOG_DIR": tmpdir.name}):
-        with patch('sys.argv', ["calculate_storage.py"]):
-          with self.assertLogs(level='INFO') as log:
-            exit_status = calculate_storage.main()
-            self.assertTrue(any("Please input issue number" in message for message in log.output))
-      self.assertEqual(exit_status, 1)
-    finally:
-      self._cleanup_logging_handlers()
-      tmpdir.cleanup()
+    with patch('calculate_storage.setup_logging', return_value="unused.log"):
+      with patch('sys.argv', ["calculate_storage.py"]):
+        with self.assertLogs(level='INFO') as log:
+          exit_status = calculate_storage.main()
+          self.assertTrue(any("Please input issue number" in message for message in log.output))
+    self.assertEqual(exit_status, 1)
 
   @patch('calculate_storage.get_real_hostname', return_value="TEST_COMPUTER")
   @patch('calculate_storage.get_github_token', return_value="test_token")
@@ -268,23 +258,19 @@ class TestCalculateStorage(unittest.TestCase):
   @patch('calculate_storage.get_github_token', return_value="test_token")
   @patch('calculate_storage.requests.get', side_effect=calculate_storage.requests.exceptions.Timeout("secret detail"))
   def test_main_get_timeout_returns_failure(self, mock_get, mock_get_github_token):
-    tmpdir = tempfile.TemporaryDirectory()
-    try:
-      with patch.dict(os.environ, {"CALCULATE_STORAGE_LOG_DIR": tmpdir.name, "GITHUB_REPOSITORY": "book000/book000"}):
+    with patch('calculate_storage.setup_logging', return_value="unused.log"):
+      with patch.dict(os.environ, {"GITHUB_REPOSITORY": "book000/book000"}):
         with patch('sys.argv', ["calculate_storage.py", "1"]):
           with self.assertLogs(level='ERROR') as log:
             exit_status = calculate_storage.main()
-      self.assertEqual(exit_status, 1)
-      self.assertIn("GitHub API GET request failed (Timeout)", log.output[0])
-      self.assertNotIn("secret detail", log.output[0])
-      mock_get.assert_called_once_with(
-        "https://api.github.com/repos/book000/book000/issues/1",
-        headers={"Authorization": "token test_token"},
-        timeout=(5, 30)
-      )
-    finally:
-      self._cleanup_logging_handlers()
-      tmpdir.cleanup()
+    self.assertEqual(exit_status, 1)
+    self.assertIn("GitHub API GET request failed (Timeout)", log.output[0])
+    self.assertNotIn("secret detail", log.output[0])
+    mock_get.assert_called_once_with(
+      "https://api.github.com/repos/book000/book000/issues/1",
+      headers={"Authorization": "token test_token"},
+      timeout=(5, 30)
+    )
 
   @patch('calculate_storage.save_results')
   @patch('calculate_storage.psutil.disk_usage', return_value=DiskUsage(total=100 * 1024, used=50 * 1024, free=50 * 1024, percent=50))
@@ -301,27 +287,23 @@ class TestCalculateStorage(unittest.TestCase):
         raise calculate_storage.requests.exceptions.Timeout("secret detail")
 
     server.intercept = intercept
-    tmpdir = tempfile.TemporaryDirectory()
-    try:
-      with patch.dict(os.environ, {"CALCULATE_STORAGE_LOG_DIR": tmpdir.name, "GITHUB_REPOSITORY": "book000/book000"}):
+    with patch('calculate_storage.setup_logging', return_value="unused.log"):
+      with patch.dict(os.environ, {"GITHUB_REPOSITORY": "book000/book000"}):
         with patch('sys.argv', ["calculate_storage.py", "1"]):
           with server.patched():
             with self.assertLogs(level='ERROR') as log:
               exit_status = calculate_storage.main()
-      self.assertEqual(exit_status, 1)
-      self.assertIn("GitHub API PATCH request failed (Timeout)", log.output[0])
-      self.assertNotIn("secret detail", log.output[0])
-      patches = server.body_patches()
-      self.assertEqual(len(patches), 2)
-      self.assertEqual(patches[0]["headers"], {"Authorization": "token test_token"})
-      self.assertEqual(patches[0]["timeout"], (5, 30))
-      self.assertEqual(
-        patches[0]["json"],
-        {"body": "| ✅ | TEST_COMPUTER | C: | 50.00 KB (50%) | 100.00 KB (SSD) | <!-- calculate-storage#TEST_COMPUTER#C -->"}
-      )
-    finally:
-      self._cleanup_logging_handlers()
-      tmpdir.cleanup()
+    self.assertEqual(exit_status, 1)
+    self.assertIn("GitHub API PATCH request failed (Timeout)", log.output[0])
+    self.assertNotIn("secret detail", log.output[0])
+    patches = server.body_patches()
+    self.assertEqual(len(patches), 2)
+    self.assertEqual(patches[0]["headers"], {"Authorization": "token test_token"})
+    self.assertEqual(patches[0]["timeout"], (5, 30))
+    self.assertEqual(
+      patches[0]["json"],
+      {"body": "| ✅ | TEST_COMPUTER | C: | 50.00 KB (50%) | 100.00 KB (SSD) | <!-- calculate-storage#TEST_COMPUTER#C -->"}
+    )
 
   @patch('calculate_storage.save_results')
   @patch('calculate_storage.psutil.disk_usage', return_value=DiskUsage(total=100 * 1024, used=50 * 1024, free=50 * 1024, percent=50))
@@ -338,20 +320,16 @@ class TestCalculateStorage(unittest.TestCase):
         raise calculate_storage.requests.exceptions.Timeout("secret detail")
 
     server.intercept = intercept
-    tmpdir = tempfile.TemporaryDirectory()
-    try:
-      with patch.dict(os.environ, {"CALCULATE_STORAGE_LOG_DIR": tmpdir.name, "GITHUB_REPOSITORY": "book000/book000"}):
+    with patch('calculate_storage.setup_logging', return_value="unused.log"):
+      with patch.dict(os.environ, {"GITHUB_REPOSITORY": "book000/book000"}):
         with patch('sys.argv', ["calculate_storage.py", "1"]):
           with server.patched():
             with self.assertLogs(level='ERROR') as log:
               exit_status = calculate_storage.main()
-      self.assertEqual(exit_status, 1)
-      self.assertIn("GitHub API GET request failed (Timeout)", log.output[0])
-      self.assertNotIn("secret detail", log.output[0])
-      self.assertEqual(len(server.sent("GET", server.issue_url)), 3)
-    finally:
-      self._cleanup_logging_handlers()
-      tmpdir.cleanup()
+    self.assertEqual(exit_status, 1)
+    self.assertIn("GitHub API GET request failed (Timeout)", log.output[0])
+    self.assertNotIn("secret detail", log.output[0])
+    self.assertEqual(len(server.sent("GET", server.issue_url)), 3)
 
   def _assert_body_patch_status_raises(self, status, text):
     server = FakeIssueServer("| 🔴 | HOST | C | 99% | 1 GB (SSD) | <!-- calculate-storage#HOST#C -->")
@@ -379,6 +357,52 @@ class TestCalculateStorage(unittest.TestCase):
       self.assertEqual(issue.get_human_readable_size(1024), "1.00 KB")
       self.assertEqual(issue.get_human_readable_size(1048576), "1.00 MB")
       self.assertEqual(issue.get_human_readable_size(1073741824), "1.00 GB")
+
+  SIZE_EXPECTATIONS = (
+    (0, "0.00 B"),
+    (512, "512.00 B"),
+    (1023, "1023.00 B"),
+    (1024, "1.00 KB"),
+    (1024**4, "1.00 TB"),
+    (1024**5, "1.00 PB"),
+    (1024**6, "1024.00 PB"),
+  )
+
+  def test_get_human_readable_size_covers_bytes_to_petabytes_without_raising(self):
+    with patch.object(calculate_storage.GitHubIssue, '_GitHubIssue__get_issue_body', return_value="Mocked body"):
+      issue = calculate_storage.GitHubIssue("test_repo", 1, "test_token")
+      for size, expected in self.SIZE_EXPECTATIONS:
+        with self.subTest(size):
+          self.assertEqual(issue.get_human_readable_size(size), expected)
+
+  def test_every_formatted_size_is_loaded_as_a_managed_row(self):
+    for _, size in self.SIZE_EXPECTATIONS:
+      with self.subTest(size):
+        body = f"| ✅ | HOST | C | {size} (50%) | {size} (SSD) | <!-- calculate-storage#HOST#C -->"
+        with patch.object(calculate_storage.GitHubIssue, '_GitHubIssue__get_issue_body', return_value=body):
+          issue = calculate_storage.GitHubIssue("test_repo", 1, "test_token")
+        self.assertEqual(len(issue.storage_rows), 1)
+        self.assertEqual(issue.storage_rows[0]["markdown"]["size"], size)
+
+  def test_row_written_in_bytes_is_loaded_again_by_the_next_run(self):
+    server = FakeIssueServer(ROW_C)
+    usage = DiskUsage(total=512, used=256, free=256, percent=50)
+    with server.patched():
+      issue = calculate_storage.GitHubIssue("test_repo", 1, "test_token")
+      self.assertTrue(issue.update_storage_row("HOST", "C", usage))
+      issue.update_issue_body()
+
+    next_run = FakeIssueServer(server.body)
+    with next_run.patched():
+      reloaded = calculate_storage.GitHubIssue("test_repo", 1, "test_token")
+    self.assertEqual(len(reloaded.storage_rows), 1)
+    self.assertEqual(reloaded.storage_rows[0]["markdown"]["size"], "512.00 B")
+
+  def test_get_storage_rows_rejects_unit_outside_the_contract(self):
+    body = "| ✅ | HOST | C | 50% | 1.00 XB (SSD) | <!-- calculate-storage#HOST#C -->"
+    with patch.object(calculate_storage.GitHubIssue, '_GitHubIssue__get_issue_body', return_value=body):
+      issue = calculate_storage.GitHubIssue("test_repo", 1, "test_token")
+    self.assertEqual(len(issue.storage_rows), 0)
 
   @patch('psutil.disk_usage')
   def test_update_storage_row(self, mock_disk_usage):
@@ -762,6 +786,20 @@ class TestRecordComments(unittest.TestCase):
 
     self.assertEqual(found, {("HOST", "C"): {"id": 7, "values": {"checkmark": "✅", "used": "50.00 GB (50%)", "size": "100.00 GB"}}})
 
+  def test_find_records_accepts_bytes_and_petabyte_units(self):
+    payload = '{"checkmark": "✅", "used": "512.00 B (50%)", "size": "1.00 PB"}'
+    found = self._find([{"id": 7, "body": f"{RECORD_MARKER_C}\n{payload}", "updated_at": OLD_TIMESTAMP}])
+
+    self.assertEqual(found, {("HOST", "C"): {"id": 7, "values": {"checkmark": "✅", "used": "512.00 B (50%)", "size": "1.00 PB"}}})
+
+  def test_find_records_skips_unit_outside_the_contract(self):
+    payload = '{"checkmark": "✅", "used": "50.00 GB (50%)", "size": "1.00 XB"}'
+    with self.assertLogs(level="WARNING") as log:
+      found = self._find([{"id": 7, "body": f"{RECORD_MARKER_C}\n{payload}", "updated_at": OLD_TIMESTAMP}])
+
+    self.assertEqual(found, {})
+    self.assertEqual(log.output, ["WARNING:root:Skipped invalid record HOST#C"])
+
   def test_find_records_skips_invalid_records_and_names_only_the_marker(self):
     valid = '{"checkmark": "✅", "used": "50.00 GB (50%)", "size": "100.00 GB"}'
     invalid_bodies = {
@@ -1086,23 +1124,16 @@ class TestUpdateFlow(unittest.TestCase):
     self.assertEqual(server.sleeps(), [3.0])
 
   def _run_main(self, server):
-    tmpdir = tempfile.TemporaryDirectory()
-    try:
-      with patch.dict(os.environ, {"CALCULATE_STORAGE_LOG_DIR": tmpdir.name, "GITHUB_REPOSITORY": "test_repo"}), \
-           patch('sys.argv', ["calculate_storage.py", "1"]), \
-           patch('calculate_storage.get_github_token', return_value="test_token"), \
-           patch('calculate_storage.get_real_hostname', return_value="HOST"), \
-           patch('calculate_storage.save_results'), \
-           patch('calculate_storage.psutil.disk_usage', return_value=DiskUsage(total=100 * 1024**3, used=50 * 1024**3, free=50 * 1024**3, percent=50)), \
-           server.patched(), \
-           self.assertLogs(level="ERROR") as log:
-        return calculate_storage.main(), log.output
-    finally:
-      root_logger = calculate_storage.logging.getLogger()
-      for handler in list(root_logger.handlers):
-        root_logger.removeHandler(handler)
-        handler.close()
-      tmpdir.cleanup()
+    with patch.dict(os.environ, {"GITHUB_REPOSITORY": "test_repo"}), \
+         patch('sys.argv', ["calculate_storage.py", "1"]), \
+         patch('calculate_storage.setup_logging', return_value="unused.log"), \
+         patch('calculate_storage.get_github_token', return_value="test_token"), \
+         patch('calculate_storage.get_real_hostname', return_value="HOST"), \
+         patch('calculate_storage.save_results'), \
+         patch('calculate_storage.psutil.disk_usage', return_value=DiskUsage(total=100 * 1024**3, used=50 * 1024**3, free=50 * 1024**3, percent=50)), \
+         server.patched(), \
+         self.assertLogs(level="ERROR") as log:
+      return calculate_storage.main(), log.output
 
   def test_main_returns_1_when_rows_cannot_be_confirmed(self):
     server = FakeIssueServer(ROW_C)
