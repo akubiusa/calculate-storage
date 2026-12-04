@@ -18,8 +18,10 @@ TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR")
 COMMENTS_PER_PAGE = 100
 RECORD_MAX_BYTES = 1024
 RECORD_CHECKMARKS = ("✅", "🔴")
-RECORD_USED_REGEX = re.compile(r"^[0-9.]+ [TGMK]?B \([0-9.]+%\)$")
-RECORD_SIZE_REGEX = re.compile(r"^[0-9.]+ [TGMK]?B$")
+SIZE_UNITS = ("B", "KB", "MB", "GB", "TB", "PB")
+SIZE_UNIT_PATTERN = "(?:" + "|".join(SIZE_UNITS) + ")"
+RECORD_USED_REGEX = re.compile(rf"^[0-9.]+ {SIZE_UNIT_PATTERN} \([0-9.]+%\)$")
+RECORD_SIZE_REGEX = re.compile(rf"^[0-9.]+ {SIZE_UNIT_PATTERN}$")
 RECORD_KEYS = {"checkmark", "used", "size"}
 
 class IssueUpdateError(Exception):
@@ -116,7 +118,7 @@ class GitHubIssue:
 
   row_regex = re.compile(r"(?P<markdown>.*) <!-- calculate-storage#(?P<computer_name>.+)#(?P<drive>.+) -->")
   # Matches the size and drive type column, e.g. "1.90 TB (HDD)"
-  size_regex = re.compile(r"^(?P<size>[0-9.]+ [TGMK]B) \((?P<drive_type>.+)\)$")
+  size_regex = re.compile(rf"^(?P<size>[0-9.]+ {SIZE_UNIT_PATTERN}) \((?P<drive_type>.+)\)$")
 
   def __init__(self, repo_name, issue_number, github_token):
     self.repo_name = repo_name
@@ -378,12 +380,11 @@ class GitHubIssue:
     }
 
   def get_human_readable_size(self, size):
-    units = ['B', 'KB', 'MB', 'GB', 'TB']
     unit = 0
-    while size >= 1024:
+    while size >= 1024 and unit < len(SIZE_UNITS) - 1:
       size /= 1024
       unit += 1
-    return f'{size:.2f} {units[unit]}'
+    return f'{size:.2f} {SIZE_UNITS[unit]}'
 
 def is_valid_issue_number(issue_number):
   if issue_number is None:
